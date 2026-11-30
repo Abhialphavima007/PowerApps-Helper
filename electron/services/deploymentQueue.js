@@ -1,6 +1,6 @@
 'use strict';
 
-// v1.0.6 — existing ZIPs retain original three- or four-part versions.
+// v1.1.0 — preserve reviewed artifact fingerprints for history retries.
 const crypto = require('crypto');
 const fs = require('fs');
 const GUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -40,6 +40,7 @@ async function preflight(params, { dataverse, zip, checkAccount }) {
         throw new Error('A selected ZIP changed after review. Choose the solution packages again: ' + item.solutionUniqueName);
       }
       const inspection = zip.inspect(bytes);
+      item.sha256 = crypto.createHash('sha256').update(bytes).digest('hex');
       if (!UNIQUE_NAME.test(inspection.uniqueName || '')) throw new Error(`Cannot review ${artifact}: a valid solution unique name is missing from solution.xml.`);
       const versionPattern = snapshot.mode === 'file' ? ZIP_VERSION : SOURCE_VERSION;
       if (!versionPattern.test(inspection.version || '')) {
@@ -129,17 +130,19 @@ async function runQueue(params, services) {
     } catch (error) { result = { ok: false, error: error.message }; }
     results.push({ solutionUniqueName: item.solutionUniqueName, ...result });
     await services.onResult?.(snapshot, index, result);
-    services.onItem?.(index, result.ok ? 'done' : 'error', result.ok ? (result.warning || 'Deployment completed.') : result.error, snapshot.queueId);
+    services.onItem?.(index, result.ok ? 'done' : 'error', result.ok ? (result.message || result.warning || 'Deployment completed.') : result.error, snapshot.queueId);
     if (!result.ok) {
       for (let next = index + 1; next < snapshot.items.length; next++) {
         services.onItem?.(next, 'skipped', 'Not started because an earlier solution failed.', snapshot.queueId);
       }
       return { ok: false, queueId: snapshot.queueId, results,
+        alreadyInstalled: results.filter(entry => entry.skipped).length,
         completed: results.filter(entry => entry.ok).length, total: snapshot.items.length,
         error: item.solutionUniqueName + ': ' + (result.error || 'Deployment failed.') };
     }
   }
-  return { ok: true, queueId: snapshot.queueId, results, completed: results.length, total: snapshot.items.length };
+  return { ok: true, queueId: snapshot.queueId, results, completed: results.length,
+    alreadyInstalled: results.filter(entry => entry.skipped).length, total: snapshot.items.length };
 }
 
 module.exports = { prepareQueue, runQueue };

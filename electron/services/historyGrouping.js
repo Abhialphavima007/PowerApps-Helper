@@ -1,6 +1,6 @@
 'use strict';
 
-// v1.0.1 — additive saved-package identity on queues and child records.
+// v1.1.0 — preserve retry settings and distinguish installed skips from failures.
 const queueHistoryId = queueId => 'queue_' + queueId;
 
 function groupHistory(deployments, queues = []) {
@@ -53,7 +53,9 @@ function groupHistory(deployments, queues = []) {
       deploymentMethod: first.deploymentMethod, exportManaged: first.exportManaged,
       mixedTypes: types.size > 1, status, queueCount: count, completed, failed, skipped,
       error: queue?.error || solutions.find(item => item.error)?.error,
-      warning: queue?.warning, workItems: first.workItems,
+      warning: queue?.warning, workItems: first.workItems, description: first.description, notes: first.notes,
+      retryOf: first.retryOf, overwrite: first.overwrite, publishChanges: first.publishChanges,
+      alreadyInstalled: solutions.filter(item => item.skipped === true).length,
       solutions
     });
   }

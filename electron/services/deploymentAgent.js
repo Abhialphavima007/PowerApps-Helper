@@ -219,6 +219,7 @@ function failure(error, attempts, repairs, analysis, lastImport) {
   return {
     ok: false, error: String(error?.message || error), attempts, repairs, analysis,
     importJobId: lastImport?.importJobId,
+    importAccepted: lastImport?.importAccepted, sha256: lastImport?.sha256,
     importCompleted: !!lastImport?.importCompleted,
     phase: lastImport?.phase,
     dependencies: lastImport?.dependencies || [],
@@ -252,6 +253,8 @@ function makeHistoryRecord(snapshot, result, accountUsername) {
     queueCount: snapshot.queueCount,
     importJobId: result.importJobId,
     importCompleted: result.importCompleted,
+    skipped: result.skipped, installedVersion: result.installedVersion, message: result.message,
+    sha256: result.sha256, importAccepted: result.importAccepted,
     phase: result.phase,
     agent: {
       attempts: result.attempts || [], repairs: result.repairs || [],
@@ -263,6 +266,7 @@ function makeHistoryRecord(snapshot, result, accountUsername) {
     dependencies: finalAnalysis?.inspection?.dependencies || [],
     summary: finalAnalysis?.inspection?.summary || {},
     notes: snapshot.notes,
+    overwrite: snapshot.overwrite, publishChanges: snapshot.publishChanges,
     warning: result.warning || null,
     status: result.ok ? 'success' : 'failed',
     error: result.ok ? null : result.error
@@ -278,6 +282,7 @@ async function runAgentDeployment(snapshot, services) {
   let analysis = snapshot.analysis || null;
   const storageWarnings = analysis?.stored?.warning ? [analysis.stored.warning] : [];
   let lastImport;
+  let importedAnalysis;
   let repairApproval;
   try {
     if (!analysis) {
@@ -340,9 +345,15 @@ async function runAgentDeployment(snapshot, services) {
       await checkAccount();
       if (cycle) await repairApproval.assertValid();
       report('import', 'running', 1, cycle ? 'Retrying import after source repair (' + (cycle + 1) + ' of ' + (MAX_REPAIR_CYCLES + 1) + ')…' : 'Starting import…');
+      importedAnalysis = analysis;
       lastImport = await dataverse.importSolutionFromFile(snapshot.targetUrl, analysis.artifact, {
-        overwrite: snapshot.overwrite, publishWorkflows: true
+        overwrite: snapshot.overwrite, publishWorkflows: true, retrySameVersion: cycle > 0,
+        expectedSha256: cycle === 0 ? snapshot.sha256 : undefined
       }, (percent, message) => report('import', 'running', percent, message));
+      if (lastImport.ok && lastImport.skipped) {
+        report('import', 'done', 100, lastImport.message);
+        return { ...lastImport, warning: storageWarnings.join(' '), attempts, repairs, analysis };
+      }
       attempts.push({
         number: cycle + 1, ok: !!lastImport.ok, importJobId: lastImport.importJobId || null,
         asyncOperationId: lastImport.asyncOperationId || null,
@@ -363,10 +374,10 @@ async function runAgentDeployment(snapshot, services) {
             report('publish', 'done', 100, 'Published.');
           } catch (error) {
             report('publish', 'error', null, 'Publish warning: ' + error.message);
-            return { ok: true, importCompleted: true, warning: [...storageWarnings, 'Import succeeded, but publishing failed: ' + error.message].join(' '), attempts, repairs, analysis, importJobId: lastImport.importJobId };
+            return { ...lastImport, importCompleted: true, warning: [...storageWarnings, 'Import succeeded, but publishing failed: ' + error.message].join(' '), attempts, repairs, analysis };
           }
         }
-        return { ok: true, importCompleted: true, warning: storageWarnings.join(' '), attempts, repairs, analysis, importJobId: lastImport.importJobId };
+        return { ...lastImport, importCompleted: true, warning: storageWarnings.join(' '), attempts, repairs, analysis };
       }
       report('import', 'error', null, lastImport.error || 'Import failed.');
       if (lastImport.importCompleted || ['installation', 'authentication', 'importTimeout'].includes(lastImport.phase)) {
@@ -622,7 +633,9 @@ async function runAgentDeployment(snapshot, services) {
     }
   } catch (error) {
     report('agent', 'error', null, error.message);
-    return { ...failure(error, attempts, repairs, analysis, lastImport), warning: storageWarnings.join(' ') };
+    // Keep the artifact paired with the last submitted fingerprint if a later
+    // repair export exists but approval/account checks stop before its import.
+    return { ...failure(error, attempts, repairs, importedAnalysis || analysis, lastImport), warning: storageWarnings.join(' ') };
   }
 }
 

@@ -21,6 +21,12 @@ export default function HistoryView() {
   const [message, setMessage] = useState(null);
   const [error, setError] = useState('');
   const [exporting, setExporting] = useState(false);
+  const [retrying, setRetrying] = useState(false);
+  const [retryMessage, setRetryMessage] = useState('');
+  const [retryError, setRetryError] = useState('');
+  const retryPending = useRef(false);
+  const retryUnsubscribe = useRef(null);
+  const mounted = useRef(true);
   const viewButton = useRef(null);
   const detailRequest = useRef(0);
 
@@ -56,7 +62,10 @@ export default function HistoryView() {
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
   }, [filters, page, pageSize, refresh]);
-  useEffect(() => () => { detailRequest.current += 1; }, []);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; detailRequest.current += 1; retryUnsubscribe.current?.(); };
+  }, []);
 
   const sourceOptions = result?.sourceOptions || [];
   const targetOptions = result?.targetOptions || [];
@@ -87,6 +96,42 @@ export default function HistoryView() {
       else if (!result.canceled) setError(result.error || 'Could not export history.');
     } catch (e) { setError(String(e.message || e)); }
     finally { setExporting(false); }
+  };
+  const retryDeployment = async (chooseFiles = false) => {
+    if (retryPending.current) return;
+    retryPending.current = true;
+    setRetrying(true); setRetryError(''); setRetryMessage('');
+    const requestId = `history-${Date.now()}-${Math.random()}`;
+    const offQueue = api.deploy.onQueueProgress(data => {
+      if (mounted.current && data.requestId === requestId) setRetryMessage(`Solution ${data.index + 1}: ${data.message}`);
+    });
+    const offProgress = api.deploy.onProgress(data => {
+      if (mounted.current && data.message && ['import', 'publish'].includes(data.stage)) setRetryMessage(data.message);
+    });
+    let listening = true;
+    const unsubscribe = () => { if (listening) { listening = false; offQueue(); offProgress(); } };
+    retryUnsubscribe.current = unsubscribe;
+    try {
+      let artifacts;
+      if (chooseFiles) {
+        const selection = await api.deploy.pickZip({ multiple: true });
+        if (selection.canceled || !selection.paths?.length) return;
+        if (!mounted.current) return;
+        artifacts = selection.paths;
+      }
+      setRetryMessage(`Checking installed solutions in ${selected.targetEnv || selected.targetUrl}…`);
+      const outcome = await api.history.retry(selected.id, requestId, artifacts);
+      if (!mounted.current) return;
+      if (!outcome.ok) setRetryError(outcome.error || 'Deployment retry stopped.');
+      else setRetryMessage(`Deployment completed. ${outcome.alreadyInstalled || 0} solution(s) already installed and skipped.`);
+      if (outcome.queueId) {
+        const record = await api.history.get(`queue_${outcome.queueId}`);
+        if (!mounted.current) return;
+        if (record) setSelected(record);
+      }
+      load();
+    } catch (error) { if (mounted.current) setRetryError(String(error.message || error)); }
+    finally { unsubscribe(); retryUnsubscribe.current = null; retryPending.current = false; if (mounted.current) setRetrying(false); }
   };
   const deleteItems = async (selectedIds) => {
     setExporting(true);
@@ -190,12 +235,13 @@ export default function HistoryView() {
         <button className="btn small secondary" disabled={historyBusy || exporting || currentPage === totalPages} onClick={() => setPage(totalPages)}>Last</button>
       </nav>}
 
-      {selected && <Detail d={selected} returnFocus={viewButton} onClose={() => setSelected(null)} />}
+      {selected && <Detail d={selected} returnFocus={viewButton} onClose={() => { setSelected(null); setRetryError(''); setRetryMessage(''); }}
+        retrying={retrying} retryMessage={retryMessage} retryError={retryError} onRetry={retryDeployment} />}
     </div>
   );
 }
 
-function Detail({ d, onClose, returnFocus }) {
+function Detail({ d, onClose, returnFocus, retrying, retryMessage, retryError, onRetry }) {
   const dialogRef = useRef(null);
   const titleRef = useRef(null);
   const lastSolutionIndex = useRef(null);
@@ -213,13 +259,23 @@ function Detail({ d, onClose, returnFocus }) {
   useEffect(() => {
     if (solutionIndex != null) titleRef.current?.focus();
   }, [solutionIndex]);
+  useEffect(() => { setSolutionIndex(null); lastSolutionIndex.current = null; }, [d.id]);
   return (
-    <dialog ref={dialogRef} className="history-dialog" aria-labelledby="history-detail-title" onCancel={(event) => { event.preventDefault(); onClose(); }}>
+    <dialog ref={dialogRef} className="history-dialog" aria-labelledby="history-detail-title" onCancel={(event) => { event.preventDefault(); if (!retrying) onClose(); }}>
       <div className="history-dialog-head">
         <div><span className="eyebrow">{solution ? `SOLUTION ${solutionIndex + 1} OF ${d.queueCount}` : 'DEPLOYMENT DETAILS'}</span><h2 ref={titleRef} tabIndex={-1} id="history-detail-title">{solution ? `${solution.solution}${solution.version ? ` · v${solution.version}` : ''}` : d.kind === 'queue' ? `${d.package?.name || 'Deployment queue'} · ${d.queueCount} solutions` : `${d.solution} · v${d.version}`}</h2></div>
-        <button className="btn small secondary" autoFocus onClick={onClose}>Close</button>
+        <button className="btn small secondary" autoFocus disabled={retrying} onClick={onClose}>Close</button>
       </div>
       <div className="history-dialog-body">
+        {(['failed', 'pending'].includes(d.status) || retrying || retryError || retryMessage) && <section aria-label="Retry deployment">
+          <p>Retry to {d.targetEnv || d.targetUrl}. Installed solutions at the same or a newer version are skipped; a confirmed failed import is retried at the same version. Remaining solutions run in the original order. Timed-out imports must finish before retrying.</p>
+          <div className="toolbar">
+            <button className="btn small" disabled={retrying} onClick={() => onRetry()}>Retry import to this environment</button>
+            <button className="btn small secondary" disabled={retrying} onClick={() => onRetry(true)}>Retry with selected ZIPs</button>
+          </div>
+          {retryMessage && <p role="status">{retryMessage}</p>}
+          {retryError && <div className="alert err" role="alert">{retryError}</div>}
+        </section>}
         {d.kind === 'queue' ? solution ? <>
           <button className="btn small secondary history-back" onClick={() => setSolutionIndex(null)}>← All solutions</button>
           <SolutionDetails d={solution} />
@@ -258,7 +314,7 @@ function QueueDetails({ d, openSolution, returnFocusIndex }) {
       {d.solutions.map((item, index) => <div className="history-queue-solution" key={index}>
         <span className="history-queue-position" aria-label={`Position ${index + 1}`}>{index + 1}</span>
         <div className="history-queue-name"><strong>{item.solution}</strong><span className="muted">{item.version ? `v${item.version} · ` : ''}{item.exportManaged ? 'Managed' : 'Unmanaged'}</span></div>
-        <HistoryStatus status={item.status} />
+        {item.skipped ? <span className="pill ok">Already installed · skipped</span> : <HistoryStatus status={item.status} />}
         <button ref={button => { buttons.current[index] = button; }} className="btn small secondary" aria-label={`View history for solution ${index + 1}, ${item.solution}`} onClick={() => openSolution(index)}>View details</button>
       </div>)}
     </div>
@@ -291,6 +347,7 @@ function SolutionDetails({ d }) {
               : (d.artifact ? <button className="btn small secondary" onClick={() => api.util.revealPath(d.artifact)}>Reveal .zip</button> : '—')}
         </div>
       </div>
+      {d.skipped && <div className="alert info">{d.message || `Already installed at v${d.installedVersion}; import skipped.`}</div>}
       {d.historyRecorded === false && <div className="alert info">{d.status === 'skipped' ? 'This solution was not deployed because the queue stopped.' : d.status === 'waiting' ? 'This solution has not started.' : d.status === 'running' ? 'This solution has no completed history record yet.' : d.status === 'unrecorded' ? 'The original queue did not save history for this position. Its solution details and outcome are unavailable.' : 'The full individual history record is unavailable. This view shows the outcome saved with the queue.'}</div>}
       {d.workItems && (
         <>

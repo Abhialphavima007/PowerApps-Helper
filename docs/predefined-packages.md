@@ -1,5 +1,9 @@
 # Local predefined packages
 
+## Update — 30 November 2026
+
+Source/ZIP package imports skip same/newer installed versions and recover from documented Microsoft customization locks. Failed deployments can retry from History in their original environment/order with original ZIPs. See [import recovery](import-recovery.md) for current behavior and tests; earlier validation below is historical.
+
 ## Changelog — 27 November 2026
 
 Package library service 1.1.3; deployment queue 1.0.6; history grouping 1.0.1. Desktop 0.1.6 packages these features in a local Windows release candidate. No dependencies, Dataverse tables or registrations were added. See [release notes](releases/0.1.6.md) and the [setup guide](setup-guide.md).

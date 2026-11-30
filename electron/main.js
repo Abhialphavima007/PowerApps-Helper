@@ -23,6 +23,7 @@ const windowsHello = require('./services/windowsHello');
 const { createDeploymentPower } = require('./services/deploymentPower');
 const deploymentAgent = require('./services/deploymentAgent');
 const deploymentQueue = require('./services/deploymentQueue');
+const { prepareHistoryRetry } = require('./services/historyRetry');
 const packageLibrary = require('./services/packageLibrary');
 const { createDeploymentNotifier } = require('./services/deploymentNotifications');
 const { createDeploymentAutomation, settings: automationSettings } = require('./services/deploymentAutomation');
@@ -522,7 +523,7 @@ function registerIpc() {
       report('agent', result.ok ? 'done' : 'error', result.ok ? 100 : null, result.ok ? (saved ? 'Deployment recorded in history.' : 'Import finished; history could not be saved.') : result.error);
       notifyDeployment(result.ok ? (warning ? 'Deployment needs attention' : 'Deployment complete') : 'Deployment stopped',
         result.ok
-          ? (warning || `Imported ${snapshot.solutionUniqueName} v${snapshot.version} to ${snapshot.targetEnv}.`)
+          ? (warning || result.message || `Imported ${snapshot.solutionUniqueName} v${snapshot.version} to ${snapshot.targetEnv}.`)
           : (result.error || 'Agent deployment stopped before import could finish.'));
       const reporting = await deploymentAutomation.recordOutcome(snapshot, { ...result, warning })
         .catch(() => ({ ok: false, error: 'Deployment reporting could not be queued. Check reporting settings.' }));
@@ -539,7 +540,7 @@ function registerIpc() {
   ipcMain.handle('deploy:agent', exclusiveDeployment(agentDeployment));
 
   // === Import into target (async, real progress) + optional publish ===
-  const importDeployment = async params => {
+  const importDeployment = async (params, retrySameVersion = false) => {
     const { targetEnvUrl, targetEnvName, solutionName, artifact, overwrite, publishChanges, exportManaged } = params;
     const current = await auth.status().catch(() => ({}));
     const snapshot = { runId: crypto.randomUUID(), accountId: current.account?.homeAccountId,
@@ -555,7 +556,8 @@ function registerIpc() {
     try {
       report('import', 'running', 1, 'Starting import…');
       const r = await dataverse.importSolutionFromFile(
-        targetEnvUrl, artifact, { overwrite, publishWorkflows: true, expectedSha256: params.expectedSha256 },
+        targetEnvUrl, artifact, { overwrite, publishWorkflows: true, expectedSha256: params.expectedSha256,
+          retrySameVersion },
         (pct, msg) => report('import', 'running', pct, msg)
       );
       if (!r.ok) {
@@ -568,10 +570,10 @@ function registerIpc() {
           .catch(() => ({ ok: false, error: 'Deployment reporting could not be queued. Check reporting settings.' }));
         return r;
       }
-      report('import', 'done', 100, 'Imported.');
+      report('import', 'done', 100, r.message || 'Imported.');
 
       let publishWarning = '';
-      if (publishChanges && !exportManaged) {
+      if (!r.skipped && publishChanges && !exportManaged) {
         report('publish', 'running', null, 'Publishing customizations…');
         try {
           await dataverse.publishAll(targetEnvUrl);
@@ -582,7 +584,7 @@ function registerIpc() {
         }
       }
       notifyDeployment(publishWarning ? 'Deployment needs attention' : 'Deployment complete',
-        publishWarning || `Imported ${solutionName || 'solution'} to ${targetEnvName || targetEnvUrl}.`);
+        publishWarning || r.message || `Imported ${solutionName || 'solution'} to ${targetEnvName || targetEnvUrl}.`);
       const teams = teamsNotifications.finish(snapshot.runId, { ...r, warning: publishWarning });
       const reporting = await deploymentAutomation.recordOutcome(snapshot, { ...r, warning: publishWarning })
         .catch(() => ({ ok: false, error: 'Deployment reporting could not be queued. Check reporting settings.' }));
@@ -599,11 +601,11 @@ function registerIpc() {
   ipcMain.handle('deploy:import', exclusiveDeployment(importDeployment));
 
   // One captured account, route and ordered list for the entire queue.
-  const queueAction = async (params, prepare) => {
+  const queueAction = async (params, prepare, historyRetry = false) => {
     const { account } = await auth.status();
     if (!account || account.homeAccountId !== params.accountId) throw new Error('The active Microsoft account changed. Review the queue again.');
     const snapshot = structuredClone(params);
-    await packageLibrary.verifyQueue(libraryFolder(), snapshot);
+    if (!historyRetry) await packageLibrary.verifyQueue(libraryFolder(), snapshot);
     const historyWarnings = new Set();
     const updateQueueHistory = (queueId, index, patch) => {
       try { store.updateDeploymentQueue(queueId, index, patch); }
@@ -631,7 +633,10 @@ function registerIpc() {
         status: result.ok ? 'success' : 'failed', error: result.error || null,
         warning: result.warning || null, recordId: result.record?.id,
         importCompleted: result.importCompleted, importJobId: result.importJobId,
-        phase: result.phase, runId: result.runId
+        phase: result.phase, runId: result.runId, skipped: result.skipped,
+        installedVersion: result.installedVersion, message: result.message,
+        importAccepted: result.importAccepted, sha256: result.sha256 || queue.items[index].sha256,
+        artifact: result.analysis?.artifact || result.record?.artifact || queue.items[index].analysis?.artifact
       }),
       exportItem: (queue, item, index) => exportDeployment({ sourceEnvUrl: queue.sourceUrl, sourceEnvName: queue.sourceEnv,
         targetEnvName: queue.targetEnv, account: account.username, solutionId: item.solutionId,
@@ -646,10 +651,10 @@ function registerIpc() {
           sourceEnvUrl: queue.sourceUrl || '', sourceEnvName: queue.sourceEnv || 'Package file',
           solutionName: item.solution || item.solutionUniqueName, solutionUniqueName: item.solutionUniqueName,
           artifact: item.analysis.artifact, version: item.version, overwrite: queue.overwrite,
-          expectedSha256: queue.package?.mode === 'file' ? item.sha256 : undefined,
+          expectedSha256: item.sha256,
           publishChanges: queue.publishChanges, exportManaged: item.exportManaged ?? queue.exportManaged,
           description: queue.description, notes: queue.notes,
-          queueIndex: index, queueCount: queue.items.length });
+          queueIndex: index, queueCount: queue.items.length }, historyRetry && item.retrySameVersion === true);
         let warning = result.warning || '';
         let record;
         try {
@@ -666,6 +671,8 @@ function registerIpc() {
             dependencies: item.analysis.inspection.dependencies, summary: item.analysis.inspection.summary,
             status: result.ok ? 'success' : 'failed', error: result.ok ? null : result.error,
             importCompleted: result.importCompleted, importJobId: result.importJobId, phase: result.phase,
+            sha256: result.sha256 || item.sha256, importAccepted: result.importAccepted,
+            skipped: result.skipped, installedVersion: result.installedVersion, message: result.message,
             warning: [warning, item.analysis.stored?.warning].filter(Boolean).join(' '),
             runId: result.runId, reporting: result.reporting, teams: result.teams, teamsNotifications: result.teamsNotifications });
         } catch (error) { warning = [warning, 'Deployment history could not be saved: ' + error.message].filter(Boolean).join(' '); }
@@ -678,6 +685,17 @@ function registerIpc() {
     };
     return dataverse.withAccount(snapshot.accountId, async () => {
       if (prepare) return deploymentQueue.prepareQueue(snapshot, services);
+      if (historyRetry) {
+        for (const item of snapshot.items) {
+          if (!Object.hasOwn(item, 'pendingImportJobId')) continue;
+          await checkAccount();
+          const outcome = await dataverse.getImportJobOutcome(snapshot.targetUrl, item.pendingImportJobId);
+          if (outcome === 'unknown') {
+            throw new Error(`The original import for ${item.solutionUniqueName} is still running or its outcome is unconfirmed. Check target solution history and retry after it finishes.`);
+          }
+          item.retrySameVersion = outcome === 'failed';
+        }
+      }
       const result = await deploymentQueue.runQueue(snapshot, services);
       updateQueueHistory(result.queueId, null, { status: result.ok ? 'success' : 'failed',
         finishedAt: new Date().toISOString(), error: result.error || null,
@@ -687,6 +705,13 @@ function registerIpc() {
   };
   ipcMain.handle('deploy:prepareQueue', exclusiveDeployment(params => queueAction(params, true)));
   ipcMain.handle('deploy:queue', exclusiveDeployment(params => queueAction(params, false)));
+  ipcMain.handle('history:retry', exclusiveDeployment(async params => {
+    const record = store.getHistoryEntry(params?.id);
+    const { account } = await auth.status();
+    const snapshot = prepareHistoryRetry(record, account, zip, params?.artifacts);
+    snapshot.requestId = params.requestId;
+    return queueAction(snapshot, false, true);
+  }));
 
   // === Persist a deployment record + write notes file ===
   ipcMain.handle('deploy:record', async (_e, record) => {

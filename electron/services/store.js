@@ -148,10 +148,13 @@ function startDeploymentQueue(queue, account) {
     targetEnv: queue.targetEnv, targetUrl: queue.targetUrl, account,
     deploymentMethod: queue.useAgent ? 'agent' : 'queue', exportManaged: queue.exportManaged,
     package: queue.package,
+    retryOf: queue.retryOf, overwrite: queue.overwrite, publishChanges: queue.publishChanges,
     description: queue.description, workItems: queue.workItems, notes: queue.notes,
     items: queue.items.map(item => ({ solution: item.solution || item.solutionUniqueName,
       solutionUniqueName: item.solutionUniqueName, version: item.version,
       exportManaged: item.exportManaged ?? queue.exportManaged,
+      artifact: item.analysis?.artifact || item.artifact, sha256: item.sha256,
+      retrySameVersion: item.retrySameVersion === true,
       deploymentMethod: queue.useAgent ? 'agent' : 'queue', status: 'waiting' }))
   };
   data.queues = [...(data.queues || []), record];

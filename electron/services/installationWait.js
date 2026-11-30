@@ -1,13 +1,17 @@
 'use strict';
 
-// v1.1.0 — background installation budget starts when blocking work is found.
+// v1.2.0 — documented customization locks and concurrent solution operations.
 const MAX_WAIT_MS = 15 * 60 * 1000;
 const CHECK_INTERVAL_MS = 10 * 1000;
 
-function isInstallationBusy(message) {
+function isInstallationBusy(message, code) {
   const text = String(message || '');
+  // Microsoft CustomizationLockEx_*; never classify a generic installation failure.
+  if (/^0x8004f06[12347]$/i.test(String(code || ''))) return true;
   // Retry only a rejected concurrent solution operation, never a generic failure.
-  return /cannot start another[\s\S]*previous[\s\S]*(?:RibbonData|Import|Uninstall|Publish)[\s\S]*running/i.test(text) ||
+  return /cannot start (?:the requested operation(?:\s*\[[^\]]+\])?|another\s*\[[^\]]+\]) because there is (?:another\s*\[[^\]]+\]|a previous\s*\[[^\]]+\]|a customization) running at this moment/i.test(text) ||
+    /cannot start another[\s\S]*previous[\s\S]*(?:RibbonData|Import|Uninstall|Publish)[\s\S]*running/i.test(text) ||
+    /solution installation or removal failed due to the installation or removal of another solution at the same time/i.test(text) ||
     /(?:solution import|ribbon(?:data)? (?:installation|import)) (?:is already|is currently|is) (?:running|in progress)/i.test(text);
 }
 
@@ -25,12 +29,12 @@ async function waitForInstallation({ readActive, report = () => {}, settle = fal
       if (!active.length) {
         idleChecks++;
         if (idleChecks >= (settle ? 2 : 1)) return;
-        report('Import completed. Checking for Microsoft background solution/RibbonData installation…');
+        report('Checking that background solution and customization operations have finished…');
       } else {
         waitDeadline ??= now() + MAX_WAIT_MS;
         idleChecks = 0;
         const names = [...new Set(active.map(item => item.solutionname || 'background installation'))].join(', ');
-        report(`Waiting for Microsoft background installation: ${names}. Checking again in 10 seconds (maximum 15 minutes). This solution's import is tracked separately…`);
+        report(`Waiting for background solution/customization operations: ${names}. Checking again in 10 seconds (maximum 15 minutes). This solution's import is tracked separately…`);
       }
     } catch (error) {
       idleChecks = 0;

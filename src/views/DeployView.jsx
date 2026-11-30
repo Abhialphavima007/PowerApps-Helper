@@ -579,6 +579,9 @@ export default function DeployView({ account, envs, envLoading, envError, refres
         dependencies: analysis.inspection?.dependencies || [], summary: analysis.inspection?.summary || {},
         notes: effectiveNotes, status: r.ok ? 'success' : 'failed', warning: [r.warning, analysis.stored?.warning].filter(Boolean).join(' ') || null, error: r.ok ? null : r.error,
         importCompleted: r.importCompleted, importJobId: r.importJobId, phase: r.phase,
+        skipped: r.skipped, installedVersion: r.installedVersion, message: r.message, sha256: r.sha256,
+        importAccepted: r.importAccepted,
+        overwrite: forceOverwrite, publishChanges,
         runId: r.runId, reporting: r.reporting, teamsNotifications: r.teamsNotifications, teams: r.teams
       });
       setRecord(rec);
@@ -947,7 +950,7 @@ export default function DeployView({ account, envs, envLoading, envError, refres
         <h3>Deploy {loadedPackage?.name || 'queue'} to {envName(envs, targetUrl)}</h3>
         <p className="muted">{sourceMode ? loadedPackage?.sourceEnv || envName(envs, sourceUrl) : 'Package files'} → {envName(envs, targetUrl)} · {queueItems.length} solutions</p>
         <QueueList items={queueItems} statuses={queueStatuses} />
-        <p className="muted">Uses your signed-in Microsoft account. Each selected solution's import is tracked separately. If Microsoft background solution or ribbon installation is detected, the queue checks every 10 seconds and waits up to 15 minutes before continuing. A failure stops the queue.</p>
+        <p className="muted">Uses your signed-in Microsoft account. Solutions already installed at the same or a newer version are skipped. Each import is tracked separately. When another solution or Microsoft customization operation is running, Helper checks every 10 seconds and waits up to 15 minutes. A failure stops the queue; retry from History resumes in the original order.</p>
         {!queueResult && <>
           <label htmlFor="queue-deploy-notes">Deployment notes</label>
           <textarea id="queue-deploy-notes" disabled={busy} value={effectiveNotes} onChange={event => setNotes(event.target.value)} />
@@ -1008,7 +1011,7 @@ export default function DeployView({ account, envs, envLoading, envError, refres
           {(busy || activeStages.length > 0) && <ProgressPanel stages={activeStages} progress={progress} />}
           {importResult && (
             <div className={'alert ' + (importResult.ok ? 'info' : 'err')} style={{ marginTop: 14 }}>
-              {importResult.ok ? (record ? '✔ Import completed and recorded in history.' : '✔ Import completed; history could not be saved.') : (importResult.agent ? '✖ Agent stopped: ' : '✖ Import failed: ') + (importResult.error || '')}
+              {importResult.ok ? (importResult.skipped ? importResult.message : (record ? '✔ Import completed and recorded in history.' : '✔ Import completed; history could not be saved.')) : (importResult.agent ? '✖ Agent stopped: ' : '✖ Import failed: ') + (importResult.error || '')}
               {(record?.warning || importResult.warning) && <p>{record?.warning || importResult.warning}</p>}
               {!importResult.ok && importResult.importCompleted && <p>The solution import completed, but the installation check failed. Check its target status before deploying it again.</p>}
               {importResult.attempts?.length > 0 && <p>Import attempts: {importResult.attempts.length}. Source components added: {importResult.repairs?.length || 0}.</p>}

@@ -109,6 +109,7 @@ contextBridge.exposeInMainWorld('api', {
     query: (options) => ipcRenderer.invoke('history:query', options),
     matchingIds: (filters) => ipcRenderer.invoke('history:matchingIds', filters),
     get: (id) => ipcRenderer.invoke('history:get', id),
+    retry: (id, requestId, artifacts) => ipcRenderer.invoke('history:retry', { id, requestId, artifacts }),
     delete: (ids) => ipcRenderer.invoke('history:delete', ids),
     export: (ids, format) => ipcRenderer.invoke('history:export', ids, format)
   },

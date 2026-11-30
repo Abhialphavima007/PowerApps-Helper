@@ -30,6 +30,48 @@ function snapshot() {
   };
 }
 
+test('an installed agent solution skips approval, repair and publishing', async () => {
+  const selected = { ...snapshot(), exportManaged: false, sha256: 'original-fingerprint' };
+  selected.analysis.inspection.managed = false;
+  const result = await agent.runAgentDeployment(selected, {
+    dataverse: {
+      importSolutionFromFile: async (_url, _artifact, options) => {
+        assert.equal(options.expectedSha256, selected.sha256);
+        return { ok: true, skipped: true, installedVersion: selected.version,
+          message: 'Already installed', importCompleted: false, sha256: selected.sha256 };
+      },
+      publishAll: async () => assert.fail('Installed skips must not publish'),
+      addSolutionComponent: async () => assert.fail('Installed skips must not repair')
+    },
+    requestApproval: async () => assert.fail('Installed skips need no dependency approval')
+  });
+  assert.equal(result.ok, true); assert.equal(result.skipped, true);
+  assert.equal(result.attempts.length, 0); assert.equal(result.repairs.length, 0);
+  const record = agent.makeHistoryRecord(selected, result, selected.account);
+  assert.equal(record.skipped, true); assert.equal(record.installedVersion, selected.version);
+  assert.equal(record.sha256, selected.sha256); assert.equal(record.importCompleted, false);
+});
+
+test('a retry stopped after repair export retains the last submitted artifact and fingerprint', async () => {
+  const selected = snapshot(); let storedRepair = false; let imports = 0;
+  const result = await runApprovedDeployment(selected, {
+    dataverse: {
+      importSolutionFromFile: async () => { imports++; return { ok: false, importAccepted: true,
+        sha256: 'submitted-fingerprint', error: 'Missing dependency', dependencies: [dependency] }; },
+      listSolutions: async () => ({ solutions: [{ uniqueName: 'Sample', solutionId: selected.solutionId, isManaged: false }] }),
+      addSolutionComponent: async () => {}, publishAll: async () => {}, exportToFile: async () => {}
+    },
+    zip: { inspect: () => ({ uniqueName: 'Sample', managed: true, version: selected.version, dependencies: [] }) },
+    artifactsDir: () => 'artifacts', storeArtifact: async () => { storedRepair = true; return {}; },
+    checkAccount: async () => { if (storedRepair) throw new Error('Account expired before repaired import'); }
+  });
+  assert.equal(result.ok, false); assert.equal(imports, 1);
+  assert.match(result.error, /Account expired/);
+  const record = agent.makeHistoryRecord(selected, result, selected.account);
+  assert.equal(record.artifact, 'first.zip'); assert.equal(record.sha256, 'submitted-fingerprint');
+  assert.equal(record.importAccepted, true);
+});
+
 test('missing, rejected or unverifiable approval stops before any source side effect', async () => {
   for (const requestApproval of [undefined, async () => { throw new Error('Rejected by approver'); },
     async () => ({}), async () => ({ assertValid: async () => { throw new Error('Approval expired'); } })]) {
@@ -148,6 +190,8 @@ test('repairs from a failed import, re-exports, retries, and preserves deploymen
   assert.deepEqual(calls.publishes, [[selected.sourceUrl]]);
   assert.deepEqual(calls.order, ['add', 'publish', 'export']);
   assert.equal(calls.imports.length, 2);
+  assert.equal(calls.imports[0].options.retrySameVersion, false);
+  assert.equal(calls.imports[1].options.retrySameVersion, true);
   assert.notEqual(calls.imports[1].artifact, 'first.zip');
   assert.deepEqual(selected, original);
   const history = agent.makeHistoryRecord(selected, result, selected.account);

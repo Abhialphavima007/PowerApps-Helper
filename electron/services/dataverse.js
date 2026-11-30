@@ -12,7 +12,7 @@ const installation = require('./installationWait');
 const deploymentAccount = new AsyncLocalStorage();
 
 const API_VERSION = 'v9.2';
-// v1.2.0 — independent per-import budgets; background readiness stays at 15 minutes.
+// v1.3.0 — installed-version skips and documented customization lock recovery.
 const IMPORT_WAIT_MS = 60 * 60 * 1000;
 const MANAGED_UPDATE_WAIT_MS = 3 * 60 * 60 * 1000;
 
@@ -242,36 +242,51 @@ async function importFailure(orgUrl, importJobId, error, asyncOperationId = null
   const dependencies = logDependencies.length ? logDependencies : errorDependencies;
   return {
     ok: false, error: errorText, importJobId, asyncOperationId, dependencies,
+    ...(installation.isInstallationBusy(errorText, error?.responseError?.code) ? { phase: 'installation' } : {}),
     importLog: (importLog || errorMatch?.message || errorText).slice(0, 12000)
   };
 }
 
-async function importWaitPolicy(orgUrl, bytes) {
+async function importWaitPolicy(orgUrl, bytes, retrySameVersion = false) {
   // Inspect the same bytes that will be submitted, never a display name or filename.
   const inspection = solutionZip.inspect(bytes);
   if (!/^[A-Za-z][A-Za-z0-9_]{0,99}$/.test(inspection.uniqueName || '')) {
     throw new Error('The selected ZIP does not contain a valid solution unique name. Review the package before importing.');
   }
-  if (!inspection.managed) return { importKind: 'standard', timeoutMs: IMPORT_WAIT_MS };
+  const { compareVersions } = require('./solutionVersions');
+  compareVersions(inspection.version, inspection.version);
 
   const filter = encodeURIComponent(`uniquename eq '${inspection.uniqueName}'`);
   const data = await request(orgUrl,
-    `/api/data/${API_VERSION}/solutions?$select=uniquename,ismanaged&$filter=${filter}&$top=2`,
+    `/api/data/${API_VERSION}/solutions?$select=uniquename,ismanaged,version&$filter=${filter}&$top=2`,
     { timeoutMs: 30000 });
   if (!Array.isArray(data.value) || data.value.length > 1 || data['@odata.nextLink'] ||
       data.value.some(solution => typeof solution.ismanaged !== 'boolean' ||
         typeof solution.uniquename !== 'string' ||
         solution.uniquename.toLowerCase() !== inspection.uniqueName.toLowerCase())) {
-    throw new Error('Could not verify whether this managed solution is already installed. Check target solution access before retrying.');
+    const error = new Error('Could not verify the installed solution. Check target solution access before retrying.');
+    error.phase = 'targetVerification';
+    throw error;
+  }
+  const installed = data.value[0];
+  if (installed && installed.ismanaged !== inspection.managed) {
+    const error = new Error('The target solution has a different managed/unmanaged type. Resolve the type conflict before importing.');
+    error.phase = 'targetVerification';
+    throw error;
+  }
+  const versionOrder = installed ? compareVersions(installed.version, inspection.version) : -1;
+  if (installed && (versionOrder > 0 || (versionOrder === 0 && !retrySameVersion))) {
+    return { skipped: true, installedVersion: installed.version,
+      message: `${inspection.uniqueName} already installed at v${installed.version}. Skipped package v${inspection.version}.` };
   }
   // An existing managed solution gets the conservative update/upgrade wait.
   // This does not change ImportSolutionAsync into a stage/apply-upgrade action.
-  return data.value[0]?.ismanaged
+  return inspection.managed && installed?.ismanaged
     ? { importKind: 'managedUpdate', timeoutMs: MANAGED_UPDATE_WAIT_MS }
     : { importKind: 'standard', timeoutMs: IMPORT_WAIT_MS };
 }
 
-async function importOnce(orgUrl, file, { overwrite = true, publishWorkflows = true, expectedSha256 } = {}, onProgress) {
+async function importOnce(orgUrl, file, { overwrite = true, publishWorkflows = true, expectedSha256, retrySameVersion = false } = {}, onProgress) {
   let bytes;
   try { bytes = fs.readFileSync(file); }
   catch (error) {
@@ -287,8 +302,14 @@ async function importOnce(orgUrl, file, { overwrite = true, publishWorkflows = t
     error.phase = 'artifact';
     throw error;
   }
-  const policy = await importWaitPolicy(orgUrl, bytes);
-  const waitDetails = { importKind: policy.importKind, importTimeoutMinutes: policy.timeoutMs / 60000 };
+  const policy = await importWaitPolicy(orgUrl, bytes, retrySameVersion);
+  if (policy.skipped) {
+    onProgress?.(100, policy.message);
+    return { ok: true, skipped: true, alreadyInstalled: true, installedVersion: policy.installedVersion,
+      message: policy.message, importCompleted: false, sha256: crypto.createHash('sha256').update(bytes).digest('hex') };
+  }
+  const waitDetails = { importKind: policy.importKind, importTimeoutMinutes: policy.timeoutMs / 60000,
+    sha256: crypto.createHash('sha256').update(bytes).digest('hex') };
   const b64 = bytes.toString('base64');
   const importJobId = crypto.randomUUID();
   const body = {
@@ -298,17 +319,17 @@ async function importOnce(orgUrl, file, { overwrite = true, publishWorkflows = t
     ImportJobId: importJobId
   };
   const report = (pct, msg) => { if (onProgress) onProgress(pct, msg); };
-  const timedOut = asyncOperationId => ({ ok: false, phase: 'importTimeout',
+  const timedOut = asyncOperationId => ({ ok: false, importAccepted: true, phase: 'importTimeout',
     error: `Import monitoring reached its ${waitDetails.importTimeoutMinutes}-minute limit. Microsoft may still be importing this solution. Check the target solution history and System Jobs before retrying; remaining queue items were not started.`,
     importJobId, asyncOperationId, ...waitDetails });
-  const rejected = error => {
+  const rejected = async error => {
     if (error.phase === 'authentication') throw error;
     // Only an HTTP rejection of the submission can be retried for concurrent
     // installation. A failed accepted job may already have applied changes.
-    if (error.status && installation.isInstallationBusy(error.message)) {
+    if (error.status && ![401, 403].includes(error.status) && installation.isInstallationBusy(error.message, error.responseError?.code)) {
       return { ok: false, error: error.message, importJobId, importRejected: true, phase: 'installation' };
     }
-    return importFailure(orgUrl, importJobId, error);
+    return { ...await importFailure(orgUrl, importJobId, error), ...waitDetails, importAccepted: false };
   };
 
   // Prefer the async message; fall back to synchronous ImportSolution.
@@ -329,7 +350,7 @@ async function importOnce(orgUrl, file, { overwrite = true, publishWorkflows = t
         return rejected(error);
       }
       report(100, 'Import completed.');
-      return { ok: true, importJobId, ...waitDetails };
+      return { ok: true, importJobId, importAccepted: true, ...waitDetails };
     }
     return rejected(e);
   }
@@ -358,10 +379,10 @@ async function importOnce(orgUrl, file, { overwrite = true, publishWorkflows = t
       // job's terminal timestamp and explicit result instead of advancing early.
       if (!asyncOperationId && job.completedon && typeof job.data === 'string') {
         if (/\bresult\s*=\s*["'](?:failure|error)["']/i.test(job.data)) {
-          return importFailure(orgUrl, importJobId, job.data);
+          return { ...await importFailure(orgUrl, importJobId, job.data), ...waitDetails, importAccepted: true };
         }
         if (job.progress === 100 && /\bresult\s*=\s*["']success["']/i.test(job.data)) {
-          return { ok: true, importJobId, ...waitDetails };
+          return { ok: true, importJobId, importAccepted: true, ...waitDetails };
         }
       }
     } catch (error) {
@@ -387,9 +408,10 @@ async function importOnce(orgUrl, file, { overwrite = true, publishWorkflows = t
     if (op.statecode === 3) {
       if (op.statuscode === 30) {
         report(100, 'Import completed.');
-        return { ok: true, importJobId, asyncOperationId, ...waitDetails };
+        return { ok: true, importJobId, asyncOperationId, importAccepted: true, ...waitDetails };
       }
-      return importFailure(orgUrl, importJobId, op.friendlymessage || op.message || 'Import failed', asyncOperationId);
+      return { ...await importFailure(orgUrl, importJobId, op.friendlymessage || op.message || 'Import failed', asyncOperationId),
+        ...waitDetails, importAccepted: true };
     }
   }
   return timedOut(asyncOperationId);
@@ -406,13 +428,12 @@ async function waitForInstallation(orgUrl, onProgress, options = {}) {
     readActive: async timeoutMs => {
       // solutionhistories can reject external callers with Microsoft's restricted-
       // publisher API error. Read documented background system jobs instead:
-      // Ribbon Client Metadata (76), Import Solution Metadata (93), and solution
-      // installation after app updates (337). Ordinary custom-solution imports,
-      // publishes, upgrades and uninstalls do not enter this background wait.
+      // Platform metadata/app updates and other solution operations can hold
+      // the same environment customization lock. Exclude our own accepted job.
       // Job names/types do not prove the publisher of an individual solution.
       // statecode=3 is terminal (success, failure or cancellation).
       // https://learn.microsoft.com/en-us/power-apps/developer/data-platform/webapi/reference/asyncoperation
-      const types = [76, 93, 337];
+      const types = [45, 76, 93, 203, 204, 207, 208, 211, 337];
       const filter = types.map(type => `operationtype eq ${type}`).join(' or ');
       const excludeOwn = ownOperationId ? ` and asyncoperationid ne ${ownOperationId}` : '';
       const data = await request(orgUrl,
@@ -439,7 +460,7 @@ async function importSolutionFromFile(orgUrl, file, options = {}, onProgress) {
       phase = 'import';
       lastResult = await importOnce(orgUrl, file, options, onProgress);
       phase = 'installation';
-      if (!lastResult.ok && lastResult.importRejected && installation.isInstallationBusy(lastResult.error)) {
+      if (!lastResult.ok && lastResult.importRejected) {
         // The server rejected this operation before it could import. The next
         // attempt uses a new job ID; repeated rejections share a 15-minute budget.
         conflictDeadline ??= Date.now() + installation.MAX_WAIT_MS;
@@ -450,13 +471,28 @@ async function importSolutionFromFile(orgUrl, file, options = {}, onProgress) {
       }
       if (!lastResult.ok) return lastResult;
       await waitForInstallation(orgUrl, onProgress, { settle: true, excludeAsyncOperationId: lastResult.asyncOperationId });
+      if (lastResult.skipped) return lastResult;
       onProgress?.(100, 'Import and Microsoft installation completed.');
       return { ...lastResult, importCompleted: true };
     }
   } catch (error) {
     return { ...lastResult, ok: false, error: error.message, phase: error.phase || phase,
-      importCompleted: !!lastResult?.ok };
+      importCompleted: !!lastResult?.ok && !lastResult?.skipped };
   }
+}
+
+async function getImportJobOutcome(orgUrl, importJobId) {
+  if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(importJobId || '')) {
+    throw new Error('The original import has no valid job reference. Check target solution history before retrying in Deploy.');
+  }
+  const job = await request(orgUrl,
+    `/api/data/${API_VERSION}/importjobs(${importJobId})?$select=progress,completedon,data`,
+    { timeoutMs: 30000 });
+  if (job.completedon && typeof job.data === 'string') {
+    if (/\bresult\s*=\s*["'](?:failure|error)["']/i.test(job.data)) return 'failed';
+    if (job.progress === 100 && /\bresult\s*=\s*["']success["']/i.test(job.data)) return 'success';
+  }
+  return 'unknown';
 }
 
 function withAccount(accountId, action) {
@@ -491,6 +527,7 @@ module.exports = {
   exportSolution,
   exportToFile,
   importSolutionFromFile,
+  getImportJobOutcome,
   waitForInstallation,
   withAccount,
   publishAll,

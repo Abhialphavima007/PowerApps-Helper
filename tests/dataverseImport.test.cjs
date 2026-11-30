@@ -4,6 +4,8 @@ const Module = require('node:module');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { solutionBytes, response } = require('./fixtures/import-harness.cjs');
+const prerequisite = url => (url.includes('/asyncoperations?') || url.includes('/solutions?')) && response({ value: [] });
 
 test('returns missing components from the failed import job', async () => {
   const originalLoad = Module._load;
@@ -14,12 +16,13 @@ test('returns missing components from the failed import job', async () => {
   const dataverse = require('../electron/services/dataverse');
   Module._load = originalLoad;
   const file = path.join(os.tmpdir(), 'powerapps-import-' + Date.now() + '.zip');
-  fs.writeFileSync(file, 'test');
+  fs.writeFileSync(file, solutionBytes());
   const originalFetch = global.fetch;
   const requested = [];
   const missingId = '11111111-2222-4333-8444-555555555555';
   global.fetch = async (url, options) => {
     requested.push({ url, method: options.method });
+    if (prerequisite(url)) return prerequisite(url);
     if (url.includes('/ImportSolutionAsync')) {
       return { ok: false, status: 400, statusText: 'Bad Request', text: async () => JSON.stringify({ error: { message: 'Import failed' } }) };
     }
@@ -46,12 +49,13 @@ test('returns missing components from the failed import job', async () => {
 test('reads escaped missing dependencies from the target import error when no import job exists', async () => {
   const dataverse = require('../electron/services/dataverse');
   const file = path.join(os.tmpdir(), 'powerapps-import-error-' + Date.now() + '.zip');
-  fs.writeFileSync(file, 'test');
+  fs.writeFileSync(file, solutionBytes());
   const originalFetch = global.fetch;
   const missingId = '11111111-2222-4333-8444-555555555555';
   const missingXml = '<MissingDependencies canResolveAllMissingDependencies="false"><MissingDependency canResolveMissingDependency="true"><Required type="61" id="{' + missingId + '}" schemaName="new_script.js"/><Dependent type="29"/></MissingDependency></MissingDependencies>';
   const escapedXml = missingXml.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
   global.fetch = async (url) => {
+    if (prerequisite(url)) return prerequisite(url);
     if (url.includes('/ImportSolutionAsync')) {
       return { ok: false, status: 400, statusText: 'Bad Request', text: async () => JSON.stringify({ error: { message: 'Solution manifest import: FAILURE. Some dependencies are missing. ' + escapedXml } }) };
     }
@@ -153,11 +157,12 @@ test('resolves global option sets and site maps by their exact source names', as
 test('captures missing dependencies from nested Dataverse error details', async () => {
   const dataverse = require('../electron/services/dataverse');
   const file = path.join(os.tmpdir(), 'powerapps-import-nested-' + Date.now() + '.zip');
-  fs.writeFileSync(file, 'test');
+  fs.writeFileSync(file, solutionBytes());
   const originalFetch = global.fetch;
   const missingId = '11111111-2222-4333-8444-555555555555';
   const xml = '<MissingDependencies><MissingDependency><Required type="61" id="' + missingId + '" schemaName="new_script.js"/></MissingDependency></MissingDependencies>';
   global.fetch = async (url) => {
+    if (prerequisite(url)) return prerequisite(url);
     if (url.includes('/ImportSolutionAsync')) {
       return { ok: false, status: 400, statusText: 'Bad Request', text: async () => JSON.stringify({ error: { message: 'Import failed', innererror: { message: xml } } }) };
     }
@@ -177,11 +182,12 @@ test('captures missing dependencies from nested Dataverse error details', async 
 test('waits briefly for a failed target import job to expose its dependency log', async () => {
   const dataverse = require('../electron/services/dataverse');
   const file = path.join(os.tmpdir(), 'powerapps-import-delayed-' + Date.now() + '.zip');
-  fs.writeFileSync(file, 'test');
+  fs.writeFileSync(file, solutionBytes());
   const originalFetch = global.fetch;
   const missingId = '11111111-2222-4333-8444-555555555555';
   let jobReads = 0;
   global.fetch = async (url) => {
+    if (prerequisite(url)) return prerequisite(url);
     if (url.includes('/ImportSolutionAsync')) {
       return { ok: false, status: 400, statusText: 'Bad Request', text: async () => JSON.stringify({ error: { message: 'Missing dependencies' } }) };
     }

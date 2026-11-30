@@ -1,5 +1,9 @@
 # Grouped deployment history
 
+## Update — 30 November 2026
+
+History supports retrying failed/pending deployments to their original environment using original ordered ZIPs. Same/newer installed versions skip; confirmed accepted failures can retry the same version. Timed-out jobs need a confirmed outcome first. Retry creates linked history and retains the original. See [import recovery](import-recovery.md) for current behavior, contracts and testing. Earlier validation below is historical.
+
 ## Changelog — 27 November 2026
 
 History projection version 1.0.1; deployment queue version 1.0.4. Desktop version remains 0.1.5. No dependencies or external Dataverse schema were changed; no installer or release was produced.

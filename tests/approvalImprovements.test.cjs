@@ -137,7 +137,7 @@ test('the actual IPC registrations protect export, import and the complete agent
     deploymentHandler(handler) { handler.protected = true; return handler; } };
   vm.runInNewContext(source.slice(source.indexOf('function registerIpc() {')), context);
   context.registerIpc();
-  assert.deepEqual([...wrapped].sort(), ['deploy:agent','deploy:export','deploy:import']);
+  assert.deepEqual([...wrapped].sort(), ['deploy:agent','deploy:export','deploy:import','deploy:prepareQueue','deploy:queue','history:retry']);
   assert.match(source, /dataverse, mcp: null, zip/);
   assert.doesNotMatch(source, /require\(['"]\.\/services\/dataverseMcp/);
 });

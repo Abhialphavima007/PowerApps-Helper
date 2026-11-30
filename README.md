@@ -15,7 +15,7 @@ A cross-platform (Windows, macOS, and Linux) desktop app for deploying Microsoft
 - **Light and Dark mode** — switch instantly using the sun/moon button in the sidebar or **Settings → Appearance**. Your choice is remembered on this computer.
 - **List your environments** automatically via the Global Discovery Service.
 - Pick a **source** and **target** environment and an **unmanaged source solution**; export it as a managed or unmanaged package.
-- Choose **Single solution** or **Multiple solutions**, select source solutions or ZIPs, and arrange the multiple-solution queue with Up/Down controls. Imports run one at a time using the signed-in Microsoft account. Each selected solution's import is tracked separately. Detected Microsoft background solution/ribbon installation is checked every 10 seconds for up to 15 minutes per wait; an import or installation failure stops the queue. See [queue behavior and validation](docs/solution-deployment-queue.md).
+- Choose **Single solution** or **Multiple solutions**, select source solutions or ZIPs, and arrange the multiple-solution queue with Up/Down controls. Imports run one at a time using the signed-in Microsoft account. Same/newer installed versions skip; newer packages update older versions. Microsoft solution/customization operations are checked every 10 seconds for up to 15 minutes per wait. A failure stops the queue; retry from **History** uses the original target/order, skipping completed solutions. See [import recovery, Microsoft operations and tests](docs/import-recovery.md) and [queue behavior](docs/solution-deployment-queue.md).
 - **Bump the version** before export (auto-suggested).
 - **Predefined packages** — save a named source selection or existing solution ZIPs and their import order (for example, PREXA) in a local library. Selecting it later loads current source solutions or the saved ZIP locations in order for review and sequential deployment. Save ZIP selections from **Deploy existing package (.zip)**. ZIPs remain in place; missing or changed files require reselection. Choose the library folder from the third deployment option; other computers need the definitions and access to any referenced ZIPs. See [local package workflow and storage](docs/predefined-packages.md).
 - **Describe what's changing** + link **Azure DevOps work items** — load user stories, child tasks, descriptions, acceptance criteria, and comments; use AI to draft an editable change summary.
@@ -216,10 +216,10 @@ index.html, vite.config.js, package.json
 ## Notes & limits
 
 - First sign-in uses your chosen browser or device-code method; afterward tokens refresh silently.
-- Very large solution imports run asynchronously with polling (15-min ceiling).
+- Solution imports use asynchronous monitoring with separate import and background-operation wait limits.
 - Managed vs unmanaged export is your choice per deployment.
 - Microsoft handles MFA and conditional access for either method. Some tenants block device-code authentication.
 
-## Desktop release 0.1.6
+## Desktop release 0.1.7
 
-Normal imports can wait up to one hour. A managed ZIP updating an existing managed target solution receives up to three hours through the existing import route. Microsoft background installation checks retain their separate 15-minute limit. See [release notes](docs/releases/0.1.6.md) and the [setup guide](docs/setup-guide.md).
+Single, sequential and predefined package imports skip same/newer installed versions, wait for concurrent Microsoft customization operations, and support retries from History to the original environment. Normal imports retain a one-hour monitoring limit; existing managed updates retain three hours. Background waits retain a separate 15-minute limit. See [release notes](docs/releases/0.1.7.md), [recovery details](docs/import-recovery.md) and the [setup guide](docs/setup-guide.md).
