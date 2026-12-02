@@ -135,9 +135,16 @@ function SolutionCombobox({ solutions, selected, onSelect, disabled, loading }) 
   </div>;
 }
 
+function queueKey(item) { return item.solutionId || `${item.solutionUniqueName}|${item.version}|${item.exportManaged}|${item.artifact || ''}`; }
+function VersionAdvice({ plan }) {
+  return <div aria-live="polite">
+    {(plan.errors || []).map((issue, index) => <p key={index} className="alert err">{issue.message}</p>)}
+    {(plan.guidance || []).map((advice, index) => <p key={index} className="alert info">{advice.message}</p>)}
+  </div>;
+}
 function QueueList({ items, statuses = {}, validationIssues = [], editable = false, onMove, onRemove, onVersion }) {
   return <ol className="deployment-queue" aria-label="Solution deployment order" aria-live="polite">
-    {items.map((item, index) => <li key={item.solutionUniqueName} className={'queue-item ' + (statuses[index]?.status || '')}>
+    {items.map((item, index) => <li key={queueKey(item)} className={'queue-item ' + (statuses[index]?.status || '')}>
       <span className="queue-position" aria-label={`Position ${index + 1}`}>{index + 1}</span>
       <div className="queue-details">
         <b>{item.solution || item.solutionUniqueName}</b>
@@ -178,6 +185,9 @@ export default function DeployView({ account, envs, envLoading, envError, refres
   const [queueItems, setQueueItems] = useState([]);
   const [queueStatuses, setQueueStatuses] = useState({});
   const [queueResult, setQueueResult] = useState(null);
+  const [versionPlan, setVersionPlan] = useState({ errors: [], guidance: [] });
+  const [versionReviewBusy, setVersionReviewBusy] = useState(false);
+  const [fileSelectionMessage, setFileSelectionMessage] = useState('');
   const queueRequest = useRef('');
   const draftAccount = useRef(account?.homeAccountId);
   const [step, setStep] = useState('config');
@@ -230,6 +240,19 @@ export default function DeployView({ account, envs, envLoading, envError, refres
     setQueueStatuses(previous => ({ ...previous, [data.index]: { status: data.status, message: data.message } }));
     if (data.status === 'running') setProgress({});
   }), []);
+  useEffect(() => {
+    let cancelled = false;
+    setVersionPlan({ errors: [], guidance: [] });
+    if (sourceMode || !queueItems.length) { setVersionReviewBusy(false); return; }
+    setVersionReviewBusy(true);
+    api.deploy.assessVersions(queueItems).then(result => {
+      if (cancelled) return;
+      setVersionPlan(result.ok ? result : { errors: [{ message: result.error || 'Version review failed.' }], guidance: [] });
+    }).catch(() => {
+      if (!cancelled) setVersionPlan({ errors: [{ message: 'Version review failed. Review the queue again.' }], guidance: [] });
+    }).finally(() => { if (!cancelled) setVersionReviewBusy(false); });
+    return () => { cancelled = true; };
+  }, [queueItems, sourceMode]);
 
   const selectedSolution = useMemo(() => solutions.find((s) => s.uniqueName === solutionName), [solutions, solutionName]);
 
@@ -291,9 +314,12 @@ export default function DeployView({ account, envs, envLoading, envError, refres
 
   const resetProgress = (keys) => setProgress((prev) => { const next = { ...prev }; keys.forEach((k) => delete next[k]); return next; });
 
-  const canAnalyzeSource = sourceUrl && targetUrl && selectedSolution && !selectedSolution.isManaged && sourceUrl !== targetUrl;
-  const canAnalyzeFile = targetUrl && filePath && analysis?.artifact === filePath;
-  const canReviewQueue = targetUrl && queueItems.length >= (mode === 'predefined' || editingPackage ? 1 : 2) &&
+  const targetVerified = !envLoading && envs.some(environment => environment.environmentUrl === targetUrl && environment.accessStatus === 'verified');
+  const sourceVerified = !envLoading && envs.some(environment => environment.environmentUrl === sourceUrl && environment.accessStatus === 'verified');
+  const routeVerified = targetVerified && (!sourceMode || sourceVerified && sourceUrl !== targetUrl);
+  const canAnalyzeSource = routeVerified && selectedSolution && !selectedSolution.isManaged;
+  const canAnalyzeFile = routeVerified && filePath && analysis?.artifact === filePath;
+  const canReviewQueue = routeVerified && !versionReviewBusy && !versionPlan.errors?.length && queueItems.length >= (mode === 'predefined' || editingPackage ? 1 : 2) &&
     (mode !== 'predefined' || loadedPackage) && (!sourceMode ||
     (sourceUrl && sourceUrl !== targetUrl && queueItems.every(item => /^\d+\.\d+\.\d+\.\d+$/.test(item.version))));
   const packageItems = multiple ? queueItems : sourceMode
@@ -307,7 +333,8 @@ export default function DeployView({ account, envs, envLoading, envError, refres
   const packageSaveIssue = !packageName.trim() ? 'Enter a package name to save.'
     : sourceMode && !sourceUrl ? 'Choose a source environment to save.'
     : !packageItems.length ? sourceMode ? 'Select at least one solution to save.' : 'Choose at least one solution ZIP and wait for its details to load.'
-    : packageFileIssues.length ? `Review ${packageFileIssues.length} solution${packageFileIssues.length === 1 ? '' : 's'} before saving.` : '';
+    : packageFileIssues.length ? `Review ${packageFileIssues.length} solution${packageFileIssues.length === 1 ? '' : 's'} before saving.`
+    : multiple && (versionReviewBusy || versionPlan.errors?.length) ? 'Resolve version review before saving.' : '';
   const canSavePackage = !packageSaveIssue;
   const changeSelection = value => {
     setEditingPackage(null); setLoadedPackage(null); setLibraryMessage('');
@@ -345,24 +372,27 @@ export default function DeployView({ account, envs, envLoading, envError, refres
   };
   const pickQueueFiles = async () => {
     const request = ++solutionRequest.current;
-    setError(''); setBusy(true);
+    setError(''); setFileSelectionMessage(''); setBusy(true);
     try {
       const picked = await api.deploy.pickZip({ multiple: true });
       if (request !== solutionRequest.current) return;
       if (!picked.ok) return;
       const additions = [];
-      const seen = new Set(queueItems.map(item => item.solutionUniqueName.toLowerCase()));
       for (const artifact of picked.paths) {
         const analysis = await api.deploy.inspectFile(artifact);
         if (request !== solutionRequest.current) return;
         if (!analysis.ok || !analysis.inspection?.uniqueName || !analysis.inspection.version) throw new Error(analysis.error || 'Choose solution ZIPs containing solution.xml.');
         const name = analysis.inspection.uniqueName;
-        if (seen.has(name.toLowerCase())) throw new Error('This solution is already selected: ' + name);
-        seen.add(name.toLowerCase());
         additions.push({ artifact, analysis, sha256: analysis.sha256, solutionUniqueName: name, solution: name,
           version: analysis.inspection.version, exportManaged: analysis.inspection.managed });
       }
-      setQueueItems(previous => [...previous, ...additions]); setQueueStatuses({});
+      const combined = [...queueItems, ...additions];
+      const plan = await api.deploy.assessVersions(combined);
+      if (request !== solutionRequest.current) return;
+      if (!plan.ok || plan.errors?.length) throw new Error(plan.error || plan.errors.map(issue => issue.message).join('\n'));
+      const duplicates = new Set(plan.duplicates || []);
+      setQueueItems(combined.filter((_item, index) => !duplicates.has(index))); setQueueStatuses({});
+      if (duplicates.size) setFileSelectionMessage(`${duplicates.size} identical ZIP ${duplicates.size === 1 ? 'copy was' : 'copies were'} already selected and ignored. Different versions are kept.`);
     } catch (error) { if (request === solutionRequest.current) setError(String(error.message || error)); }
     finally { if (request === solutionRequest.current) setBusy(false); }
   };
@@ -376,6 +406,7 @@ export default function DeployView({ account, envs, envLoading, envError, refres
     gitCommit, useAgent
   });
   const reviewQueue = async () => {
+    if (busy || !canReviewQueue) return;
     setError(''); setQueueResult(null); setQueueStatuses({}); setProgress({});
     setBusy(true); queueRequest.current = crypto.randomUUID();
     try {
@@ -386,6 +417,7 @@ export default function DeployView({ account, envs, envLoading, envError, refres
     finally { setBusy(false); }
   };
   const runQueue = async useAgent => {
+    if (busy || !canReviewQueue) return;
     setError(''); setQueueResult(null); setQueueStatuses({}); setProgress({}); setBusy(true);
     queueRequest.current = crypto.randomUUID();
     try {
@@ -498,6 +530,7 @@ export default function DeployView({ account, envs, envLoading, envError, refres
   };
 
   const runAnalyzeSource = async () => {
+    if (busy || !canAnalyzeSource) return;
     setError(''); setBusy(true); resetProgress(['version', 'export', 'analyze', 'store']); setAnalysis(null);
     try {
       const r = await api.deploy.exportSolution({
@@ -527,9 +560,10 @@ export default function DeployView({ account, envs, envLoading, envError, refres
     finally { if (request === solutionRequest.current) setBusy(false); }
   };
 
-  const runAnalyzeFile = () => { if (analysis) setStep('analyze'); };
+  const runAnalyzeFile = () => { if (!busy && canAnalyzeFile) setStep('analyze'); };
 
   const continueWithAgent = () => {
+    if (busy || !canAnalyzeSource) return;
     setError(''); setAnalysis(null); setImportResult(null); setRecord(null);
     setProgress({}); setStep('deploy');
   };
@@ -555,6 +589,7 @@ export default function DeployView({ account, envs, envLoading, envError, refres
   };
 
   const runDeploy = async () => {
+    if (busy || !routeVerified) return;
     setError(''); setBusy(true); resetProgress(['import', 'publish']); setImportResult(null);
     try {
       const r = await api.deploy.importSolution({
@@ -593,6 +628,7 @@ export default function DeployView({ account, envs, envLoading, envError, refres
   };
 
   const runAgent = async () => {
+    if (busy || !canAnalyzeSource) return;
     const snapshot = {
       mode: 'source',
       accountId: account?.homeAccountId,
@@ -674,6 +710,10 @@ export default function DeployView({ account, envs, envLoading, envError, refres
       </div>
 
       {error && <div className="alert err">{error}</div>}
+      {step !== 'config' && !routeVerified && !busy && !importResult && !queueResult && <div className="alert warn" role="alert">
+        {envLoading ? 'Checking environment access. Deployment will be available when verification finishes.'
+          : 'Access to the selected deployment route is no longer verified. Refresh environments in Accounts, then choose an accessible route.'}
+      </div>}
 
       {step === 'config' && (
         <div className="card">
@@ -723,7 +763,7 @@ export default function DeployView({ account, envs, envLoading, envError, refres
                 <p><strong>Source:</strong> {recipe.mode === 'file' ? 'Existing solution ZIPs' : recipe.sourceEnv || recipe.sourceUrl}</p>
                 {recipe.sourceUrl && <p className="muted package-source-url">{recipe.sourceUrl}</p>}
                 <p><strong>Type:</strong> {recipe.mode === 'file' ? 'Each ZIP keeps its managed or unmanaged type' : recipe.exportManaged ? 'Managed' : 'Unmanaged'}</p>
-                <ol aria-label="Saved solution order">{recipe.items.map(item => <li key={item.solutionUniqueName}>
+                <ol aria-label="Saved solution order">{recipe.items.map(item => <li key={queueKey(item)}>
                   {item.solution} <span className="muted">({item.solutionUniqueName})</span>
                   {recipe.mode === 'file' && <><span> · v{item.version} · {item.exportManaged ? 'Managed' : 'Unmanaged'}</span><div className="muted package-source-url">{item.artifact}</div></>}
                 </li>)}</ol>
@@ -824,6 +864,9 @@ export default function DeployView({ account, envs, envLoading, envError, refres
             <QueueList items={queueItems} statuses={queueStatuses} validationIssues={mode === 'file' ? packageFileIssues : []} editable={mode !== 'predefined'} onMove={moveQueueItem}
               onRemove={index => { setQueueItems(previous => previous.filter((_, position) => position !== index)); setQueueStatuses({}); }}
               onVersion={mode === 'source' ? (index, value) => { setQueueStatuses({}); setQueueItems(previous => previous.map((item, position) => position === index ? { ...item, version: value, analysis: undefined } : item)); } : undefined} />
+            {fileSelectionMessage && !sourceMode && <p className="alert info">{fileSelectionMessage}</p>}
+            {versionReviewBusy && <p className="muted" role="status">Reviewing solution versions…</p>}
+            <VersionAdvice plan={versionPlan} />
           </section>}
 
           {mode !== 'predefined' && <section className="package-save" aria-labelledby="package-save-title">
@@ -903,9 +946,10 @@ export default function DeployView({ account, envs, envLoading, envError, refres
         <div className="card">
           <h3>Review deployment queue</h3>
           <QueueList items={queueItems} />
+          <VersionAdvice plan={versionPlan} />
           <p className="muted">Imports run in this order. Open each package below to review its components and dependencies.</p>
         </div>
-        {queueItems.map(item => <details key={item.solutionUniqueName} className="queue-review">
+        {queueItems.map(item => <details key={queueKey(item)} className="queue-review">
           <summary>{item.solution || item.solutionUniqueName} · v{item.version}</summary>
           <AnalyzeStep analysis={item.analysis} managed={item.analysis.inspection.managed} onReveal={() => api.util.revealPath(item.analysis.artifact)} />
         </details>)}
@@ -950,6 +994,7 @@ export default function DeployView({ account, envs, envLoading, envError, refres
         <h3>Deploy {loadedPackage?.name || 'queue'} to {envName(envs, targetUrl)}</h3>
         <p className="muted">{sourceMode ? loadedPackage?.sourceEnv || envName(envs, sourceUrl) : 'Package files'} → {envName(envs, targetUrl)} · {queueItems.length} solutions</p>
         <QueueList items={queueItems} statuses={queueStatuses} />
+        <VersionAdvice plan={versionPlan} />
         <p className="muted">Uses your signed-in Microsoft account. Solutions already installed at the same or a newer version are skipped. Each import is tracked separately. When another solution or Microsoft customization operation is running, Helper checks every 10 seconds and waits up to 15 minutes. A failure stops the queue; retry from History resumes in the original order.</p>
         {!queueResult && <>
           <label htmlFor="queue-deploy-notes">Deployment notes</label>
@@ -969,8 +1014,8 @@ export default function DeployView({ account, envs, envLoading, envError, refres
             <p><strong>Reason:</strong> {queueResult.error}</p>
             <p>Remaining solutions were not started.</p>
           </>}
-          {queueResult.results?.filter(result => !result.ok && result.importCompleted).map(result => <p key={result.solutionUniqueName}>{result.solutionUniqueName} was imported, but the installation check failed. Check its target status before deploying it again.</p>)}
-          {queueResult.results?.filter(result => result.warning).map(result => <p key={result.solutionUniqueName}>{result.solutionUniqueName}: {result.warning}</p>)}
+          {queueResult.results?.filter(result => !result.ok && result.importCompleted).map((result, index) => <p key={index}>{result.solutionUniqueName} v{result.version} was imported, but the installation check failed. Check its target status before deploying it again.</p>)}
+          {queueResult.results?.filter(result => result.warning).map((result, index) => <p key={index}>{result.solutionUniqueName} v{result.version}: {result.warning}</p>)}
           {queueResult.warning && <p><strong>History warning:</strong> {queueResult.warning}</p>}
           <div className="right"><button className="btn small" onClick={reset}>New deployment</button></div>
         </div>}
@@ -979,6 +1024,7 @@ export default function DeployView({ account, envs, envLoading, envError, refres
       {step === 'deploy' && !multiple && (
         <div className="card">
           <h3>Deploy to {envName(envs, targetUrl)}</h3>
+          <p className="muted">A newer version updates an older installed solution. The same or a newer installed version is skipped. Managed Upgrade is a separate operation that can remove components; a version increment does not select it.</p>
           {mode === 'source' && !analysis && <div className="alert info">The agent will set the version, export the source solution, and import it into the target when you start deployment. It will repair dependencies only if the target import fails with identifiable missing components.</div>}
           <div className="grid2" style={{ marginBottom: 14 }}>
             <div className="k">Solution</div><div>{mode === 'file' ? (analysis?.inspection?.uniqueName || filePath.split(/[\\/]/).pop()) : (selectedSolution?.friendlyName || solutionName)}</div>
@@ -1003,8 +1049,8 @@ export default function DeployView({ account, envs, envLoading, envError, refres
           {!importResult && (
             <div className="right deploy-actions">
               <button className="btn secondary" disabled={busy} onClick={() => setStep(analysis ? 'analyze' : 'config')}>← Back</button>
-              {mode === 'source' && <button className="btn agent-button" disabled={busy} onClick={runAgent}>{busy ? <span className="spin" /> : 'Deploy with agent'}</button>}
-              {analysis && <button className="btn" disabled={busy} onClick={runDeploy}>{busy ? <span className="spin" /> : `🚀 Import ${managed ? 'managed' : 'unmanaged'} to target`}</button>}
+              {mode === 'source' && <button className="btn agent-button" disabled={busy || !canAnalyzeSource} onClick={runAgent}>{busy ? <span className="spin" /> : 'Deploy with agent'}</button>}
+              {analysis && <button className="btn" disabled={busy || !routeVerified} onClick={runDeploy}>{busy ? <span className="spin" /> : `🚀 Import ${managed ? 'managed' : 'unmanaged'} to target`}</button>}
             </div>
           )}
           {mode === 'source' && !importResult && <p className="muted agent-help">The agent imports and reads missing dependencies from a failed target import. It requests approval for the exact source additions, then uses the repair connection selected in Settings, publishes, re-exports and retries for up to five repair cycles. Enable and configure dependency approval in Settings before using repairs. Package dependency warnings alone do not trigger repairs. Your route, work items, description and notes stay selected.</p>}

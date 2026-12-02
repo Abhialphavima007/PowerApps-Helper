@@ -44,27 +44,48 @@ export default function App({ initialTheme = 'dark' }) {
   const [envs, setEnvs] = useState([]);
   const [envLoading, setEnvLoading] = useState(false);
   const [envError, setEnvError] = useState('');
+  const [envAccess, setEnvAccess] = useState({ unavailableEnvironments: [], checkedAt: null });
+  const activeAccountId = useRef(null);
+  const envRequest = useRef(0);
+  const accountOperation = useRef(false);
   const [providers, setProviders] = useState({ gemini: false, grok: false });
   const refreshProviders = useCallback(() => api.ai.providers().then(setProviders), []);
 
   const refreshEnvs = useCallback(async () => {
     if (!hasApi) return;
+    const request = ++envRequest.current;
+    const accountId = activeAccountId.current;
+    if (!accountId) return;
     setEnvLoading(true);
     setEnvError('');
     setEnvs([]);
+    setEnvAccess({ unavailableEnvironments: [], checkedAt: null });
     try {
       const r = await api.env.list();
-      if (r.ok) setEnvs(r.environments || []);
+      if (request !== envRequest.current || accountId !== activeAccountId.current) return;
+      if (r.accountId && r.accountId !== accountId) {
+        setEnvError('The account changed during verification. Refresh its environments.');
+        return;
+      }
+      if (r.ok) {
+        if (!r.checkedAt || (r.environments || []).some(environment => environment.accessStatus !== 'verified')) {
+          setEnvError('Environment access verification is unavailable. Restart PowerApps Helper, then refresh Accounts.');
+          return;
+        }
+        setEnvs(r.environments || []);
+        setEnvAccess({ unavailableEnvironments: r.unavailableEnvironments || [], checkedAt: r.checkedAt || null });
+      }
       else setEnvError(r.error || 'Could not list environments.');
     } catch (e) {
-      setEnvError(String(e));
+      if (request === envRequest.current) setEnvError(String(e));
     } finally {
-      setEnvLoading(false);
+      if (request === envRequest.current) setEnvLoading(false);
     }
   }, []);
 
   const refreshStatus = useCallback(async () => {
     const s = await api.auth.status();
+    activeAccountId.current = s.account?.homeAccountId || null;
     setAccount(s.account);
     setAccounts(s.accounts || []);
     setAuthReady(true);
@@ -106,19 +127,26 @@ export default function App({ initialTheme = 'dark' }) {
     await connectAccount('deviceCode');
   };
   const connectAccount = async (method) => {
+    if (accountOperation.current) return;
+    accountOperation.current = true;
     setBusyAuth(true);
     setAuthError('');
+    invalidateEnvironments();
     try {
       const r = await api.auth.add({ method });
-      if (r.ok) {
-        await refreshStatus();
-        await refreshEnvs();
-      } else {
+      if (!r.ok) {
         setAuthError(/sign-in cancelled/i.test(r.error || '') ? '' : (r.error || 'Sign-in failed.'));
       }
     } catch (e) {
       setAuthError(String(e));
     } finally {
+      try {
+        const status = await refreshStatus();
+        if (status.signedIn) await refreshEnvs();
+      } catch {
+        setEnvError('Could not verify the account after sign-in. Refresh its environments.');
+      }
+      accountOperation.current = false;
       setBusyAuth(false);
     }
   };
@@ -132,17 +160,26 @@ export default function App({ initialTheme = 'dark' }) {
     } catch (error) { setAuthError(String(error)); }
   };
 
-  const switchAccount = async (id) => {
-    await api.auth.setActive(id);
-    await refreshStatus();
-    await refreshEnvs();
+  const changeAccount = async action => {
+    if (accountOperation.current) return;
+    accountOperation.current = true; setBusyAuth(true); setAuthError('');
+    invalidateEnvironments();
+    try {
+      const result = await action();
+      if (result?.ok === false) setAuthError(result.error || 'Could not change account.');
+      const status = await refreshStatus();
+      if (status.signedIn) await refreshEnvs();
+    } catch (error) { setAuthError(String(error)); }
+    finally { accountOperation.current = false; setBusyAuth(false); }
   };
+  const switchAccount = id => changeAccount(() => api.auth.setActive(id));
+  const signOut = id => changeAccount(() => api.auth.signOut(id));
 
-  const signOut = async (id) => {
-    await api.auth.signOut(id);
-    const s = await refreshStatus();
-    if (s.signedIn) await refreshEnvs();
-    else setEnvs([]);
+  const invalidateEnvironments = () => {
+    envRequest.current += 1;
+    activeAccountId.current = null;
+    setEnvs([]); setEnvError(''); setEnvLoading(false);
+    setEnvAccess({ unavailableEnvironments: [], checkedAt: null });
   };
 
   if (!hasApi) {
@@ -212,7 +249,7 @@ export default function App({ initialTheme = 'dark' }) {
         {signedIn && tab === 'history' && <HistoryView />}
         {tab === 'account' && (
           <AccountView
-            account={account} accounts={accounts} envs={envs} envLoading={envLoading} envError={envError}
+            account={account} accounts={accounts} envs={envs} envLoading={envLoading} envError={envError} envAccess={envAccess}
             refreshEnvs={refreshEnvs}
             addAccount={addAccount} addDeviceAccount={addDeviceAccount} setSignInMethod={setSignInMethod} cancelAccount={cancelAccount} switchAccount={switchAccount} signOut={signOut} busyAuth={busyAuth} authError={authError}
           />

@@ -1,5 +1,9 @@
 # Ordered solution deployments
 
+## Update — 2 December 2026 (unreleased)
+
+Different ZIP versions of the same solution can coexist in a queue. Review gives import-order and version-increment advice, skips identical picker copies and rejects conflicting builds/types/publishers. Live source solutions still have one current version and can be selected once. Version numbers do not select Managed Upgrade. History retries preserve each version's identity. See [version, access and notification review](version-access-notification-review.md) for current evidence, contracts and rollout requirements; earlier validation below is historical.
+
 ## Update — 30 November 2026
 
 Installed same/newer versions now skip; newer packages update older versions. Single, source/ZIP queues and predefined packages share expanded Microsoft operation checks and customization-lock recovery. History retry uses the original environment/order and original ZIPs. See [import recovery](import-recovery.md) for current behavior, consumer inventory and tests; earlier validation below is historical.

@@ -67,6 +67,7 @@ contextBridge.exposeInMainWorld('api', {
     importSolution: (params) => ipcRenderer.invoke('deploy:import', params),
     runAgent: (snapshot) => ipcRenderer.invoke('deploy:agent', snapshot),
     inspectFile: (filePath) => ipcRenderer.invoke('deploy:inspectFile', { filePath }),
+    assessVersions: (items, mode = 'file') => ipcRenderer.invoke('deploy:assessVersions', { items, mode }),
     pickZip: (options) => ipcRenderer.invoke('dialog:pickZip', options),
     prepareQueue: (snapshot) => ipcRenderer.invoke('deploy:prepareQueue', snapshot),
     runQueue: (snapshot) => ipcRenderer.invoke('deploy:queue', snapshot),

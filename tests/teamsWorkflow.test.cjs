@@ -110,8 +110,10 @@ test('a fast completion retains the callback until both ordered messages finish'
   const lines = cards.map(card => card.attachments[0].content.body.map(block => block.text).join('\n'));
   assert.match(lines[0], /Started/);
   assert.match(lines[1], /Completed/);
-  assert.match(lines[1], /Development → Staging/);
-  assert.match(lines[1], /ExampleSolution v1.0.0.1/);
+  assert.match(lines[1], /\*\*Source:\*\* Development/);
+  assert.match(lines[1], /\*\*Target:\*\* Staging/);
+  assert.match(lines[1], /\*\*Name:\*\* ExampleSolution/);
+  assert.match(lines[1], /\*\*Version:\*\* 1.0.0.1/);
   assert.equal(f.requests[0].options.headers.Authorization, undefined);
   assert.equal(f.requests[0].options.redirect, 'error');
   assert.equal(f.service.get(snapshot.runId).state, 'workflow_accepted');
@@ -137,7 +139,7 @@ test('progress uses the configured gap and latest observation; queued progress s
   assert.equal(f.service.get(snapshot.runId).outcome, 'failure');
 });
 
-test('uncertain Started request is not retried; a distinct failure event still sends', async t => {
+test('uncertain Started is not replayed; fresh progress and terminal events still send', async t => {
   const f = fixture(t);
   let calls = 0;
   t.mock.method(global, 'fetch', async () => {
@@ -150,12 +152,38 @@ test('uncertain Started request is not retried; a distinct failure event still s
   assert.equal(f.service.get(snapshot.runId).state, 'attention');
   f.ticks[0].callback();
   await settle();
-  assert.equal(calls, 1);
+  assert.equal(calls, 2);
+  assert.equal(f.service.get(snapshot.runId).failedRequests, 1);
+  assert.equal(f.service.get(snapshot.runId).periodicUpdatesPaused, false);
+  assert.equal(f.service.get(snapshot.runId).state, 'attention');
+  assert.ok(f.service.get(snapshot.runId).lastAcceptedAt);
   f.service.finish(snapshot.runId, { ok: false, error: 'Synthetic deployment failure.' });
   await settle();
-  assert.equal(calls, 2);
+  assert.equal(calls, 3);
   assert.equal(f.service.get(snapshot.runId).outcome, 'failure');
 });
+
+for (const status of [400, 401, 403, 404, 410, 408, 429, 500, 503]) {
+  test(`workflow ${status} controls fresh periodic observations without replay`, async t => {
+    const f = fixture(t, { workflowRouting: 'payload' });
+    let calls = 0;
+    const events = [];
+    t.mock.method(global, 'fetch', async (_url, options) => {
+      events.push(JSON.parse(options.body).helper.event);
+      calls++;
+      return { ok: calls > 1, status: calls === 1 ? status : 202 };
+    });
+    f.service.start(snapshot); await settle();
+    f.service.update(snapshot.runId, 'import', 'running', 45, 'A fresh import observation.');
+    f.ticks[0].callback(); await settle();
+    const temporary = status === 408 || status === 429 || status >= 500;
+    assert.deepEqual(events, temporary ? ['started', 'progress'] : ['started']);
+    assert.equal(f.service.get(snapshot.runId).periodicUpdatesPaused, !temporary);
+    f.service.finish(snapshot.runId, { ok: true }); await settle();
+    assert.equal(events.at(-1), 'success');
+    assert.ok(f.service.get(snapshot.runId).completedAt);
+  });
+}
 
 test('replacing a callback cancels already closed sessions with queued messages', async t => {
   const f = fixture(t);
@@ -313,7 +341,7 @@ test('successful setup persists normalized settings and payload routing follows 
   for (const item of f.requests) {
     const body = JSON.parse(item.options.body);
     assert.deepEqual(body.helper.recipients, ['other@example.invalid']);
-    assert.equal(body.attachments[0].content.body.length, 2);
+    assert.equal(body.attachments[0].content.body.length, 5);
   }
   assert.throws(() => settings({ ...f.config(), channelLink: 'https://teams.microsoft.com/l/channel/example/general?groupId=00000000-0000-0000-0000-000000000001' }));
 });

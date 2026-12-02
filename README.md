@@ -13,11 +13,11 @@ A cross-platform (Windows, macOS, and Linux) desktop app for deploying Microsoft
 - **Sign in** with Microsoft credentials (MFA supported) — choose browser or device code. No app registration is needed when your tenant permits the default public client.
 - **Multiple accounts** — connect several work accounts, switch the active one, and the environment list follows the active account.
 - **Light and Dark mode** — switch instantly using the sun/moon button in the sidebar or **Settings → Appearance**. Your choice is remembered on this computer.
-- **List your environments** automatically via the Global Discovery Service.
+- **List your environments** automatically via the Global Discovery Service and verify current account access before offering them for deployment. Accounts shows the check time and any unavailable environments.
 - Pick a **source** and **target** environment and an **unmanaged source solution**; export it as a managed or unmanaged package.
 - Choose **Single solution** or **Multiple solutions**, select source solutions or ZIPs, and arrange the multiple-solution queue with Up/Down controls. Imports run one at a time using the signed-in Microsoft account. Same/newer installed versions skip; newer packages update older versions. Microsoft solution/customization operations are checked every 10 seconds for up to 15 minutes per wait. A failure stops the queue; retry from **History** uses the original target/order, skipping completed solutions. See [import recovery, Microsoft operations and tests](docs/import-recovery.md) and [queue behavior](docs/solution-deployment-queue.md).
 - **Bump the version** before export (auto-suggested).
-- **Predefined packages** — save a named source selection or existing solution ZIPs and their import order (for example, PREXA) in a local library. Selecting it later loads current source solutions or the saved ZIP locations in order for review and sequential deployment. Save ZIP selections from **Deploy existing package (.zip)**. ZIPs remain in place; missing or changed files require reselection. Choose the library folder from the third deployment option; other computers need the definitions and access to any referenced ZIPs. See [local package workflow and storage](docs/predefined-packages.md).
+- **Predefined packages** — save a named source selection or existing solution ZIPs and their import order (for example, PREXA) in a local library. Different ZIP versions of one solution are retained with version/order advice; conflicting builds, types or known publishers require review. Selecting a package later loads current source solutions or the saved ZIP locations in order for sequential deployment. Save ZIP selections from **Deploy existing package (.zip)**. ZIPs remain in place; missing or changed files require reselection. Choose the library folder from the third deployment option; other computers need the definitions and access to any referenced ZIPs. See [local package workflow and storage](docs/predefined-packages.md).
 - **Describe what's changing** + link **Azure DevOps work items** — load user stories, child tasks, descriptions, acceptance criteria, and comments; use AI to draft an editable change summary.
 - **Export & analyze** the solution: **content summary**, **root components**, and package dependency declarations. You can review these before importing.
 - **Store exported solutions and deployment notes** to **OneDrive** (for Business, same account) or a **local folder**, organized as `Base folder / Client / Source to Target / Solution / export files`. Choose the storage location and client name in **Settings**.
@@ -155,7 +155,7 @@ The Electron check uses the built renderer, synthetic accounts, and temporary se
 
 ## Automated releases (GitHub Actions)
 
-The current release candidate is **0.1.5**. See [release notes and local build evidence](docs/releases/0.1.5.md). Public publication remains subject to the required independent/security review and release checks.
+The current release candidate is **0.1.8**. See [release notes and local build evidence](docs/releases/0.1.8.md). Public publication remains subject to the required independent/security review and release checks.
 
 Every push to `main` starts `.github/workflows/release.yml`. It builds Windows
 installers (`.exe`), macOS disk images (`.dmg`), and Linux AppImages for x64 and
@@ -220,6 +220,6 @@ index.html, vite.config.js, package.json
 - Managed vs unmanaged export is your choice per deployment.
 - Microsoft handles MFA and conditional access for either method. Some tenants block device-code authentication.
 
-## Desktop release 0.1.7
+## Desktop release 0.1.8
 
-Single, sequential and predefined package imports skip same/newer installed versions, wait for concurrent Microsoft customization operations, and support retries from History to the original environment. Normal imports retain a one-hour monitoring limit; existing managed updates retain three hours. Background waits retain a separate 15-minute limit. See [release notes](docs/releases/0.1.7.md), [recovery details](docs/import-recovery.md) and the [setup guide](docs/setup-guide.md).
+Different ZIP versions can coexist in queues and predefined packages with content/order advice. Temporary Teams workflow failures allow later periodic updates; late status updates persist in History. Accounts verifies current access and invalidates old selections during refresh/account changes. Existing import recovery, target-version skips and monitoring limits are retained. See [release notes](docs/releases/0.1.8.md), [change evidence](docs/version-access-notification-review.md) and the [setup guide](docs/setup-guide.md).

@@ -5,7 +5,7 @@ function initials(name) {
   return String(name || '?').trim().split(/\s+/).slice(0, 2).map((part) => part[0]?.toUpperCase()).join('');
 }
 
-export default function AccountView({ account, accounts, envs, envLoading, envError, refreshEnvs, addAccount, addDeviceAccount, setSignInMethod, cancelAccount, switchAccount, signOut, busyAuth, authError }) {
+export default function AccountView({ account, accounts, envs, envLoading, envError, envAccess = {}, refreshEnvs, addAccount, addDeviceAccount, setSignInMethod, cancelAccount, switchAccount, signOut, busyAuth, authError }) {
   const ordered = [...(accounts || [])].sort((left, right) => Number(right.active) - Number(left.active));
   const remove = (item) => {
     if (window.confirm(`Remove ${item.username} from this app? You can connect it again later.`)) signOut(item.homeAccountId);
@@ -49,21 +49,30 @@ export default function AccountView({ account, accounts, envs, envLoading, envEr
         <div className="muted account-mail">{item.username}</div>
         <div className="account-tenant">Tenant {item.tenantId || '—'}</div>
         <div className="account-card-actions">
-          {!item.active && <button className="btn small" onClick={() => switchAccount(item.homeAccountId)}>Use account</button>}
-          <button className="btn small secondary" onClick={() => remove(item)}>Remove</button>
+          {!item.active && <button className="btn small" disabled={busyAuth} onClick={() => switchAccount(item.homeAccountId)}>Use account</button>}
+          <button className="btn small secondary" disabled={busyAuth} onClick={() => remove(item)}>Remove</button>
         </div>
       </div>)}
     </div>}
 
-    <div className="section-head"><div><h3>Environments {envLoading && <span className="spin" />}</h3><p className="muted">{account ? `Available to ${account.username}` : 'Connect an account to view environments.'}</p></div><button className="btn small secondary" onClick={refreshEnvs} disabled={!account || envLoading}>Refresh</button></div>
+    <div className="section-head"><div><h3>Environments {envLoading && <span className="spin" />}</h3><p className="muted">{account ? `${envLoading ? 'Checking current access' : 'Verified environments'} for ${account.username}.` : 'Connect an account to view environments.'}</p>
+      {envAccess.checkedAt && <p className="muted">Access checked {new Date(envAccess.checkedAt).toLocaleString()}. Access may change; refresh before deploying. Solution import also requires deployment permissions.</p>}
+    </div><button className="btn small secondary" onClick={refreshEnvs} disabled={!account || envLoading || busyAuth}>Refresh</button></div>
     {envError && <div className="alert warn">{envError}</div>}
-    {!account ? <div className="card empty">Add an account to load environments.</div> : !envs.length ? <div className="card empty">{envLoading ? 'Loading environments…' : 'No environments found for this account.'}</div> : <div className="environment-grid">
+    {!account ? <div className="card empty">Add an account to load environments.</div> : !envs.length ? <div className="card empty">{envLoading ? 'Checking environment access…' : 'No environments with verified access for this account.'}</div> : <div className="environment-grid">
       {envs.map((environment) => <div className="environment-card" key={environment.environmentUrl || environment.environmentId}>
         <div className="environment-card-top"><span className="environment-mark">◈</span><span className="pill muted">{environment.type || 'Environment'}</span></div>
         <h3>{environment.displayName}</h3>
+        <span className="pill ok">Access verified</span>
         <div className="muted environment-url" title={environment.environmentUrl}>{environment.environmentUrl}</div>
         <button className="btn small secondary" onClick={() => api.util.openExternal(environment.environmentUrl)}>Open environment ↗</button>
       </div>)}
     </div>}
+    {!!envAccess.unavailableEnvironments?.length && <details className="card">
+      <summary>{envAccess.unavailableEnvironments.length} environments excluded from deployment choices</summary>
+      <ul>{envAccess.unavailableEnvironments.map(environment => <li key={environment.environmentUrl}>
+        <b>{environment.displayName}</b> — {environment.accessMessage}
+      </li>)}</ul>
+    </details>}
   </div>;
 }

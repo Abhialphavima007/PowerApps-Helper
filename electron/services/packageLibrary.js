@@ -1,10 +1,11 @@
 'use strict';
 
-// v1.1.3 — accept original three- or four-part versions in existing ZIPs.
+// v1.2.0 — preserve distinct ZIP versions without changing definition schemas.
 const fs = require('fs/promises');
 const path = require('path');
 const crypto = require('crypto');
 const solutionZip = require('./solutionZip');
+const { requireVersionPlan } = require('./solutionPlan');
 const GUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const UNIQUE_NAME = /^[A-Za-z][A-Za-z0-9_]{0,99}$/;
 const SOURCE_VERSION = /^\d+\.\d+\.\d+\.\d+$/;
@@ -36,12 +37,10 @@ function definition(input, allowMissingFingerprint = false) {
       !Number.isFinite(Date.parse(input.createdAt)) || !Number.isFinite(Date.parse(input.updatedAt))) {
     throw new Error('This package definition is invalid or uses an unsupported format.');
   }
-  const seen = new Set();
   const items = input.items.map(item => {
-    if (!UNIQUE_NAME.test(item?.solutionUniqueName || '') || seen.has(item.solutionUniqueName.toLowerCase())) {
-      throw new Error('A package must contain valid, distinct solution unique names.');
+    if (!UNIQUE_NAME.test(item?.solutionUniqueName || '')) {
+      throw new Error('A package must contain valid solution unique names.');
     }
-    seen.add(item.solutionUniqueName.toLowerCase());
     const result = { solutionUniqueName: item.solutionUniqueName,
       solution: text(item.solution || item.solutionUniqueName, 'solution display name', 200, true) };
     if (fileMode) {
@@ -55,6 +54,8 @@ function definition(input, allowMissingFingerprint = false) {
     }
     return result;
   });
+  // Fingerprints can be captured during save; read and final validation require them.
+  if (!allowMissingFingerprint) requireVersionPlan(items.map(item => fileMode ? item : { ...item, version: '0.0.0.0' }), fileMode ? 'file' : 'source');
   if (fileMode) return { schemaVersion: 2, mode: 'file', id: input.id,
     name: text(input.name, 'package name', 100, true),
     description: text(input.description || '', 'package description', 2000),
@@ -171,6 +172,7 @@ async function save(location, draft) {
       exportManaged: draft.mode === 'file' ? true : draft.exportManaged,
       id, createdAt: previous?.createdAt || now, updatedAt: now }, draft.mode === 'file');
     if (result.mode === 'file') {
+      const inspected = [];
       for (const item of result.items) {
         // Older picker responses can omit the fingerprint. Preserve any saved
         // expectation for an unchanged reference; only a new reference captures it.
@@ -180,7 +182,9 @@ async function save(location, draft) {
         if (item.sha256 === undefined && saved) item.sha256 = saved.sha256;
         const verified = await inspectArtifact(item, true);
         item.sha256 = verified.sha256;
+        inspected.push(verified);
       }
+      requireVersionPlan(inspected, 'file');
       // All persisted definitions still require complete, verified fingerprints.
       result = definition(result);
     }

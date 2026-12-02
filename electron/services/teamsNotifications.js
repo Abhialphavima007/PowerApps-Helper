@@ -231,7 +231,10 @@ function createTeamsNotifications({ auth, credentials, getSettings, notify, onSt
       sourceEnv: run.context.sourceEnv, targetEnv: run.context.targetEnv, transport: run.config.transport,
       stage: run.latest.stage, message: run.latest.message, observedAt: run.observedAt,
       outcome: run.outcome, phase: run.context.phase, state: run.state, closed: run.closed, cancelled: run.cancelled, error: run.error,
-      sent: run.sent, intervalMinutes: run.config.intervalMinutes, destinations: run.destinations.map(d =>
+      sent: run.sent, failedRequests: run.failedRequests, lastAcceptedAt: run.lastAcceptedAt,
+      startedAt: new Date(run.startedAt).toISOString(), completedAt: run.completedAt ? new Date(run.completedAt).toISOString() : null,
+      periodicUpdatesPaused: !!run.workflowFailed,
+      intervalMinutes: run.config.intervalMinutes, destinations: run.destinations.map(d =>
         ({ name: d.name, state: d.state, sent: d.sent || 0 })), updatedAt: run.updatedAt };
   }
   function announce(run) {
@@ -350,11 +353,12 @@ function createTeamsNotifications({ auth, credentials, getSettings, notify, onSt
         run.progressPending = false;
         if (run.closed) return;
         update = { ...run.latest };
+        run.observedAt = new Date().toISOString();
       }
       if (!allowed(run)) return;
       if (run.config.transport === 'workflow') {
-        // A new final event is distinct from an earlier uncertain request.
-        // Suppress further periodic requests without retrying the failed event.
+        // Never replay an uncertain event. A later timer tick is a fresh event.
+        // Only persistent configuration/access errors pause periodic updates.
         if (run.workflowFailed && kind === 'progress') return;
         try {
           // Keep the version-1 private-only envelope for older Helper installs.
@@ -368,11 +372,13 @@ function createTeamsNotifications({ auth, credentials, getSettings, notify, onSt
           await workflow.post(run.workflow.url, message(run, kind, update).text, run.controller.signal, helper);
           if (run.cancelled) return;
           run.sent += 1;
-          run.state = 'workflow_accepted';
+          run.lastAcceptedAt = new Date().toISOString();
+          run.state = run.error ? 'attention' : 'workflow_accepted';
           run.destinations.forEach(dest => { dest.state = 'delivery_unconfirmed'; });
         } catch (error) {
           if (run.cancelled) return;
-          run.workflowFailed = true;
+          run.failedRequests += 1;
+          run.workflowFailed = error.retryable !== true;
           run.destinations.forEach(dest => { dest.state = 'delivery_unconfirmed'; });
           problem(run, error);
         }
@@ -442,7 +448,8 @@ function createTeamsNotifications({ auth, credentials, getSettings, notify, onSt
         ...(channel ? [{ name: 'Teams channel', channel, state: 'pending' }] : [])],
       chain: Promise.resolve(), latest: { stage: 'starting', message: snapshot.phase === 'export' ? 'Export started. Import has not started.' : 'Deployment started.' },
       controller: new AbortController(), startedAt, lastActivity: startedAt, observedAt: new Date(startedAt).toISOString(), outcome: 'pending',
-      state: config.enabled ? 'queued' : 'disabled', sent: 0, error: '', closed: false, cancelled: !config.enabled };
+      state: config.enabled ? 'queued' : 'disabled', sent: 0, failedRequests: 0, lastAcceptedAt: null,
+      error: '', closed: false, cancelled: !config.enabled };
     runs.set(id, run);
     if (error) problem(run, error);
     if (config.enabled && (config.progress || origin === 'Codex')) {

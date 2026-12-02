@@ -9,6 +9,7 @@ const { AsyncLocalStorage } = require('async_hooks');
 const auth = require('./auth');
 const solutionZip = require('./solutionZip');
 const installation = require('./installationWait');
+const { verifyEnvironments } = require('./environmentAccess');
 const deploymentAccount = new AsyncLocalStorage();
 
 const API_VERSION = 'v9.2';
@@ -16,7 +17,7 @@ const API_VERSION = 'v9.2';
 const IMPORT_WAIT_MS = 60 * 60 * 1000;
 const MANAGED_UPDATE_WAIT_MS = 3 * 60 * 60 * 1000;
 
-async function request(orgUrl, relPath, { method = 'GET', body, resource, raw, timeoutMs } = {}) {
+async function request(orgUrl, relPath, { method = 'GET', body, resource, raw, timeoutMs, redirect } = {}) {
   const accountId = deploymentAccount.getStore();
   let token;
   try {
@@ -30,6 +31,7 @@ async function request(orgUrl, relPath, { method = 'GET', body, resource, raw, t
   const url = orgUrl.replace(/\/+$/, '') + relPath;
   const res = await fetch(url, {
     method,
+    ...(redirect ? { redirect } : {}),
     headers: {
       Authorization: `Bearer ${token}`,
       'Content-Type': 'application/json; charset=utf-8',
@@ -59,8 +61,12 @@ async function request(orgUrl, relPath, { method = 'GET', body, resource, raw, t
 
 // ---- Environments (Global Discovery Service) ----
 async function discoverEnvironments() {
+  const current = await auth.status();
+  const accountId = current.account?.homeAccountId;
+  if (!accountId) throw new Error('Sign in to check environment access.');
+  return withAccount(accountId, async () => {
   const disco = auth.GLOBAL_DISCO;
-  const data = await request(disco, '/api/discovery/v2.0/Instances', { resource: disco });
+  const data = await request(disco, '/api/discovery/v2.0/Instances', { resource: disco, timeoutMs: 15000, redirect: 'error' });
   const list = (data.value || []).map((i) => ({
     displayName: i.FriendlyName || i.UrlName || i.UniqueName,
     environmentId: i.EnvironmentId || i.Id,
@@ -70,7 +76,11 @@ async function discoverEnvironments() {
   })).filter((e) => e.environmentUrl);
   // Stable, readable order.
   list.sort((a, b) => a.displayName.localeCompare(b.displayName));
-  return { ok: true, environments: list };
+  const verified = await verifyEnvironments(list, url => request(url, `/api/data/${API_VERSION}/WhoAmI`, { timeoutMs: 15000, redirect: 'error' }));
+  const latest = await auth.status();
+  if (latest.account?.homeAccountId !== accountId) return { ok: false, accountId, error: 'The active account changed. Refresh its environments.' };
+  return { ok: true, accountId, ...verified };
+  });
 }
 
 // ---- Solutions ----

@@ -2,8 +2,9 @@
 
 const fs = require('fs');
 const crypto = require('crypto');
+const { solutionKey } = require('./solutionVersions');
 
-// v1.0.0 — reconstruct reviewed ZIPs in original order using persisted history.
+// v1.1.0 — reconstruct distinct ZIP versions in their original reviewed order.
 // The target and account come from history, never from renderer-supplied URLs.
 function prepareHistoryRetry(record, account, zip, artifacts = []) {
   if (!record) throw new Error('This history record was removed. Refresh history.');
@@ -20,16 +21,20 @@ function prepareHistoryRetry(record, account, zip, artifacts = []) {
   const selected = new Map();
   for (const artifact of artifacts) {
     const inspection = zip.inspect(fs.readFileSync(artifact));
-    const key = inspection.uniqueName?.toLowerCase();
-    if (!solutions.some(solution => solution.solutionUniqueName.toLowerCase() === key)) {
+    const key = solutionKey({ solutionUniqueName: inspection.uniqueName || '', version: inspection.version, exportManaged: inspection.managed });
+    if (!solutions.some(solution => solutionKey(solution) === key)) {
+      if (solutions.some(solution => solution.solutionUniqueName.toLowerCase() === inspection.uniqueName?.toLowerCase())) {
+        throw new Error('A selected ZIP does not match its history identity, version or type. Choose the original packages.');
+      }
       throw new Error('A selected ZIP is not part of this original deployment. Choose only the original packages.');
     }
     if (selected.has(key)) throw new Error('Choose each original solution ZIP only once.');
     selected.set(key, artifact);
   }
   const items = solutions.map(solution => {
-    const saved = record.package?.items?.find(item => item.solutionUniqueName === solution.solutionUniqueName);
-    const artifact = selected.get(solution.solutionUniqueName.toLowerCase()) || solution.artifact || saved?.artifact;
+    const saved = record.package?.items?.find(item => item.version ? solutionKey(item) === solutionKey(solution)
+      : item.solutionUniqueName === solution.solutionUniqueName);
+    const artifact = selected.get(solutionKey(solution)) || solution.artifact || saved?.artifact;
     if (!artifact || !fs.existsSync(artifact)) {
       throw new Error(`The original ZIP for ${solution.solutionUniqueName || solution.solution} is unavailable. Use Retry with selected ZIPs to choose the original packages for this history.`);
     }

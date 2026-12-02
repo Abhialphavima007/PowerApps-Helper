@@ -3,6 +3,22 @@
 // MissingDependencies block (the same dependency info shown during a portal import).
 
 const AdmZip = require('adm-zip');
+const crypto = require('crypto');
+
+// Compare uncompressed entry content, ignoring only SolutionManifest/Version.
+// This is package evidence, not proof of target customizations or Upgrade intent.
+function contentFingerprint(zip) {
+  const hash = crypto.createHash('sha256');
+  for (const entry of zip.getEntries().filter(item => !item.isDirectory).sort((a, b) => a.entryName < b.entryName ? -1 : a.entryName > b.entryName ? 1 : 0)) {
+    let bytes = entry.getData();
+    if (entry.entryName === 'solution.xml') {
+      bytes = Buffer.from(bytes.toString('utf8').replace(/(<SolutionManifest\b[^>]*>)([\s\S]*?)(<\/SolutionManifest>)/i,
+        (_match, open, content, close) => open + content.replace(/<Version>[^<]*<\/Version>/i, '<Version/>') + close));
+    }
+    hash.update(JSON.stringify([entry.entryName, bytes.length])).update(bytes);
+  }
+  return hash.digest('hex');
+}
 
 function readEntry(zip, name) {
   const entry = zip.getEntry(name);
@@ -75,6 +91,8 @@ function inspect(zipPath) {
     version,
     managed: managed === '1',
     publisher,
+    publisherUniqueName: firstMatch(firstMatch(solutionXml, /<Publisher\b[^>]*>([\s\S]*?)<\/Publisher>/i), /<UniqueName>([^<]+)<\/UniqueName>/i),
+    contentFingerprint: contentFingerprint(zip),
     components,
     rootComponentRefs,
     dependencies,

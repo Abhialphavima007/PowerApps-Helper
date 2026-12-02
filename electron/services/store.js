@@ -261,6 +261,22 @@ function updateDeployment(id, patch) {
   return data.deployments[idx];
 }
 
+// Delivery settles after import/history recording. Keep that final observation.
+function updateTeamsRun(teams) {
+  if (!teams?.runId) return;
+  const data = readAll();
+  let changed = false;
+  for (const record of data.deployments) {
+    if ((record.runId || record.teams?.runId) === teams.runId) { record.teams = teams; changed = true; }
+  }
+  for (const queue of data.queues || []) {
+    for (const item of queue.items || []) {
+      if ((item.runId || item.teams?.runId) === teams.runId) { item.teams = teams; changed = true; }
+    }
+  }
+  if (changed) writeAll(data);
+}
+
 function deleteDeployments(ids) {
   const wanted = new Set(ids);
   const data = readAll();
@@ -292,5 +308,6 @@ module.exports = {
   getDeployment,
   addDeployment,
   updateDeployment,
+  updateTeamsRun,
   deleteDeployments
 };

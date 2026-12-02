@@ -13,6 +13,7 @@ const store = require('../electron/services/store');
 const library = require('../electron/services/packageLibrary');
 const account = { homeAccountId: 'original-account', username: 'person@example.invalid' };
 const target = 'https://target.crm.dynamics.com';
+const { createTeamsNotifications } = require('../electron/services/teamsNotifications');
 
 function ipcHarness(h) {
   const registered = new Map();
@@ -35,6 +36,42 @@ function ipcHarness(h) {
   context.registerIpc();
   return { invoke: (name, params) => registered.get(name)({}, params), context };
 }
+
+test('single existing-ZIP IPC continues fresh periodic Teams observations after temporary failure and returns settled delivery status', async t => {
+  const h = importHarness(t); const ipc = ipcHarness(h); const a = h.file('A');
+  const settings = { enabled: true, transport: 'workflow', recipients: 'person@example.invalid', progress: true, intervalMinutes: 10 };
+  const privateStore = new Map(), ticks = [], events = [];
+  t.mock.method(global, 'setInterval', (callback, gap) => { ticks.push({ callback, gap }); return { unref() {} }; });
+  t.mock.method(global, 'clearInterval', () => {});
+  t.mock.method(global, 'fetch', async (_url, options) => {
+    events.push(JSON.parse(options.body));
+    if (events.length === 1) throw new Error('Synthetic network failure');
+    return { ok: true, status: 202, body: { async cancel() {} } };
+  });
+  store.saveSettings({ teamsNotifications: settings });
+  const service = createTeamsNotifications({ auth: ipc.context.auth, getSettings: store.getSettings,
+    credentials: { get: key => privateStore.get(key), save: (key, value) => privateStore.set(key, value) },
+    notify() {}, onStatus: data => { if (data.closed) store.updateTeamsRun(data); } });
+  service.saveWorkflow('https://synthetic.logic.azure.com/workflows/test/triggers/manual/paths/invoke?sig=synthetic-test-only', settings);
+  t.after(() => service.dispose()); ipc.context.teamsNotifications = service;
+  let releaseImport, releaseReporting;
+  ipc.context.dataverse = { importSolutionFromFile: () => new Promise(resolve => { releaseImport = resolve; }) };
+  ipc.context.deploymentAutomation.recordOutcome = () => new Promise(resolve => { releaseReporting = resolve; });
+  const settle = async () => { for (let i = 0; i < 6; i++) await new Promise(resolve => setImmediate(resolve)); };
+  const pending = ipc.invoke('deploy:import', { targetEnvUrl: target, targetEnvName: 'Target', artifact: a.artifact,
+    solutionName: 'A', version: a.version, exportManaged: true });
+  await settle();
+  assert.equal(ticks[0].gap, 10 * 60000); assert.equal(events.length, 1);
+  assert.equal(service.list()[0].failedRequests, 1);
+  ticks[0].callback(); await settle();
+  assert.equal(events.length, 2); assert.match(JSON.stringify(events[1]), /Starting import/);
+  releaseImport({ ok: true, importCompleted: true }); await settle();
+  assert.equal(events.length, 3);
+  releaseReporting({ ok: true }); const result = await pending;
+  assert.equal(result.teams.sent, 2); assert.equal(result.teams.failedRequests, 1);
+  assert.equal(result.teams.closed, true); assert.equal(result.teams.periodicUpdatesPaused, false);
+  assert.equal(result.teams.state, 'attention'); assert.ok(result.teams.completedAt);
+});
 
 function history(items, extra = {}) {
   return { id: 'old-history', kind: 'queue', status: 'failed', solutions: items, account: account.username,

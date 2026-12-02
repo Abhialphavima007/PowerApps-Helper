@@ -28,6 +28,7 @@ const packageLibrary = require('./services/packageLibrary');
 const { createDeploymentNotifier } = require('./services/deploymentNotifications');
 const { createDeploymentAutomation, settings: automationSettings } = require('./services/deploymentAutomation');
 const { createTeamsNotifications } = require('./services/teamsNotifications');
+const { assessVersions } = require('./services/solutionPlan');
 const teamsCodex = require('./services/teamsCodex');
 const { setupFailure: workflowSetupFailure } = require('./services/teamsWorkflow');
 
@@ -87,7 +88,10 @@ app.whenReady().then(async () => {
   deploymentAutomation = createDeploymentAutomation({ auth, getSettings: store.getSettings,
     userDataPath: app.getPath('userData'), notify: notifyDeployment });
   teamsNotifications = createTeamsNotifications({ auth, credentials, getSettings: store.getSettings, notify: notifyDeployment,
-    onStatus: data => { if (win && !win.isDestroyed()) win.webContents.send('teams:progress', data); } });
+    onStatus: data => {
+      if (data.closed) { try { store.updateTeamsRun(data); } catch { /* History remains independently retryable. */ } }
+      if (win && !win.isDestroyed()) win.webContents.send('teams:progress', data);
+    } });
   teamsBridge = await teamsCodex.startBridge({ userDataPath: app.getPath('userData'), credentials,
     teams: teamsNotifications, auth, getSettings: store.getSettings });
   try { await teamsBridge.configure(); } catch { notifyDeployment('Teams connector needs attention', 'Optional Codex access could not start. Check Teams settings and secure credential storage.'); }
@@ -155,6 +159,8 @@ async function storeArtifact({ artifact, account, sourceEnv, targetEnv, solution
 }
 
 async function saveDeploymentRecord(record) {
+  const latestTeams = teamsNotifications?.get?.(record.runId || record.teams?.runId);
+  if (latestTeams) record = { ...record, teams: latestTeams };
   const saved = store.addDeployment(record);
   if (record.notes) {
     const notesFile = path.join(store.artifactsDir(), saved.id + '_notes.md');
@@ -206,6 +212,9 @@ function registerIpc() {
   // --- Environments / solutions ---
   ipcMain.handle('env:list', async () => {
     try { return await dataverse.discoverEnvironments(); } catch (e) { return fail(e); }
+  });
+  ipcMain.handle('deploy:assessVersions', (_event, { items, mode } = {}) => {
+    try { return ok(assessVersions(items, mode)); } catch (error) { return fail(error); }
   });
   ipcMain.handle('solution:list', async (_e, orgUrl) => {
     try { return await dataverse.listSolutions(orgUrl); } catch (e) { return fail(e); }
@@ -527,14 +536,16 @@ function registerIpc() {
           : (result.error || 'Agent deployment stopped before import could finish.'));
       const reporting = await deploymentAutomation.recordOutcome(snapshot, { ...result, warning })
         .catch(() => ({ ok: false, error: 'Deployment reporting could not be queued. Check reporting settings.' }));
-      if (saved) { try { saved = store.updateDeployment(saved.id, { teamsNotifications: snapshot.teamsNotifications, teams }); } catch {} }
-      return { ...result, warning, record: saved, runId: snapshot.runId, reporting, teams };
+      const latestTeams = teamsNotifications.get?.(snapshot.runId) || teams;
+      if (saved) { try { saved = store.updateDeployment(saved.id, { teamsNotifications: snapshot.teamsNotifications, teams: latestTeams }); } catch {} }
+      return { ...result, warning, record: saved, runId: snapshot.runId, reporting, teams: latestTeams };
     } catch (error) {
       report('agent', 'error', null, error.message);
       notifyDeployment('Deployment stopped', error.message);
       const teams = snapshot ? teamsNotifications.finish(snapshot.runId, { ok: false, error: error.message }) : null;
       if (snapshot) await deploymentAutomation.recordOutcome(snapshot, { ok: false, error: error.message }).catch(() => {});
-      return { ...fail(error), teams };
+      return { ...fail(error), runId: snapshot?.runId,
+        teams: teamsNotifications.get?.(snapshot?.runId) || teams };
     }
   };
   ipcMain.handle('deploy:agent', exclusiveDeployment(agentDeployment));
@@ -568,6 +579,7 @@ function registerIpc() {
         r.teamsNotifications = teamsChoice;
         r.reporting = await deploymentAutomation.recordOutcome(snapshot, r)
           .catch(() => ({ ok: false, error: 'Deployment reporting could not be queued. Check reporting settings.' }));
+        r.teams = teamsNotifications.get?.(snapshot.runId) || r.teams;
         return r;
       }
       report('import', 'done', 100, r.message || 'Imported.');
@@ -589,13 +601,13 @@ function registerIpc() {
       const reporting = await deploymentAutomation.recordOutcome(snapshot, { ...r, warning: publishWarning })
         .catch(() => ({ ok: false, error: 'Deployment reporting could not be queued. Check reporting settings.' }));
       return { ...r, ...(publishWarning ? { warning: publishWarning } : {}), runId: snapshot.runId, reporting,
-        teams, teamsNotifications: teamsChoice };
+        teams: teamsNotifications.get?.(snapshot.runId) || teams, teamsNotifications: teamsChoice };
     } catch (e) {
       report('import', 'error', null, e.message);
       notifyDeployment('Import stopped', e.message);
       const teams = teamsNotifications.finish(snapshot.runId, { ok: false, error: e.message });
       await deploymentAutomation.recordOutcome(snapshot, { ok: false, error: e.message }).catch(() => {});
-      return { ...fail(e), teams, teamsNotifications: teamsChoice };
+      return { ...fail(e), runId: snapshot.runId, teams: teamsNotifications.get?.(snapshot.runId) || teams, teamsNotifications: teamsChoice };
     }
   };
   ipcMain.handle('deploy:import', exclusiveDeployment(importDeployment));
@@ -635,6 +647,8 @@ function registerIpc() {
         importCompleted: result.importCompleted, importJobId: result.importJobId,
         phase: result.phase, runId: result.runId, skipped: result.skipped,
         installedVersion: result.installedVersion, message: result.message,
+        teams: teamsNotifications.get?.(result.runId) || result.teams,
+        teamsNotifications: result.teamsNotifications,
         importAccepted: result.importAccepted, sha256: result.sha256 || queue.items[index].sha256,
         artifact: result.analysis?.artifact || result.record?.artifact || queue.items[index].analysis?.artifact
       }),

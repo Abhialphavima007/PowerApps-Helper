@@ -1,8 +1,9 @@
 'use strict';
 
-// v1.1.0 — preserve reviewed artifact fingerprints for history retries.
+// v1.2.0 — retain distinct ZIP versions and validate version conflicts.
 const crypto = require('crypto');
 const fs = require('fs');
+const { requireVersionPlan } = require('./solutionPlan');
 const GUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const UNIQUE_NAME = /^[A-Za-z][A-Za-z0-9_]{0,99}$/;
 const SOURCE_VERSION = /^\d+\.\d+\.\d+\.\d+$/;
@@ -30,7 +31,6 @@ async function preflight(params, { dataverse, zip, checkAccount }) {
   await dataverse.whoami(snapshot.targetUrl);
   const available = snapshot.mode === 'source' ? await dataverse.listSolutions(snapshot.sourceUrl) : null;
   if (available && !available.ok) throw new Error('Could not verify the source solutions.');
-  const seen = new Set();
   for (const item of snapshot.items) {
     if (snapshot.mode === 'file' || item.analysis) {
       const artifact = snapshot.mode === 'file' ? item.artifact : item.analysis.artifact;
@@ -63,10 +63,7 @@ async function preflight(params, { dataverse, zip, checkAccount }) {
         item.exportManaged = inspection.managed;
       }
     }
-    if (!UNIQUE_NAME.test(item.solutionUniqueName || '') || seen.has(item.solutionUniqueName.toLowerCase())) {
-      throw new Error('Choose each solution only once in the queue.');
-    }
-    seen.add(item.solutionUniqueName.toLowerCase());
+    if (!UNIQUE_NAME.test(item.solutionUniqueName || '')) throw new Error('Choose a valid solution unique name.');
     if (snapshot.mode === 'source') {
       if (!GUID.test(item.solutionId || '') || !SOURCE_VERSION.test(item.version || '')) throw new Error('Every source solution needs a valid ID and four-part version.');
       const current = available.solutions?.find(solution => solution.uniqueName === item.solutionUniqueName && !solution.isManaged);
@@ -78,6 +75,7 @@ async function preflight(params, { dataverse, zip, checkAccount }) {
       }
     }
   }
+  snapshot.versionPlan = requireVersionPlan(snapshot.items, snapshot.mode);
   return snapshot;
 }
 
@@ -88,7 +86,7 @@ async function prepareQueue(params, services) {
     draft.items.forEach(item => { delete item.analysis; });
   }
   const snapshot = await preflight(draft, services);
-  if (snapshot.mode !== 'source') return { ok: true, items: snapshot.items };
+  if (snapshot.mode !== 'source') return { ok: true, items: snapshot.items, versionPlan: snapshot.versionPlan };
   const items = [];
   for (let index = 0; index < snapshot.items.length; index++) {
     await services.checkAccount();
@@ -128,7 +126,7 @@ async function runQueue(params, services) {
       // installation readiness, optional publish, and result recording.
       result = await services.runItem(snapshot, item, index);
     } catch (error) { result = { ok: false, error: error.message }; }
-    results.push({ solutionUniqueName: item.solutionUniqueName, ...result });
+    results.push({ solutionUniqueName: item.solutionUniqueName, version: item.version, exportManaged: item.exportManaged, ...result });
     await services.onResult?.(snapshot, index, result);
     services.onItem?.(index, result.ok ? 'done' : 'error', result.ok ? (result.message || result.warning || 'Deployment completed.') : result.error, snapshot.queueId);
     if (!result.ok) {

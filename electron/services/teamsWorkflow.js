@@ -74,10 +74,16 @@ async function post(url, text, signal, helper) {
       headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(envelope(text, helper)),
       signal: AbortSignal.any([AbortSignal.timeout(15000), signal]) });
   } catch {
-    throw new Error('The workflow request did not complete. Delivery is uncertain; check workflow run history before retrying.');
+    const error = new Error('The workflow request did not complete. Delivery is uncertain; check workflow run history before retrying. Later scheduled updates will use fresh observations.');
+    error.retryable = true;
+    throw error;
   }
   await response.body?.cancel();
-  if (!response.ok) throw new Error(`The Teams workflow returned ${response.status}. Check that it is enabled and its address is current. Delivery has not been confirmed.`);
+  if (!response.ok) {
+    const error = new Error(`The Teams workflow returned ${response.status}. Check that it is enabled and its address is current. Delivery has not been confirmed.`);
+    error.retryable = response.status === 408 || response.status === 429 || response.status >= 500;
+    throw error;
+  }
   // HTTP acceptance is not proof that the subsequent Teams actions succeeded.
 }
 

@@ -1,5 +1,9 @@
 # Local predefined packages
 
+## Update — 2 December 2026 (unreleased)
+
+ZIP package definitions now retain different versions of the same solution, with version-aware advice and conflict checks during selection, save, review and deployment. Source definitions still select each live solution once. Existing schema 1/source and schema 2/ZIP definitions are preserved. See [version, access and notification review](version-access-notification-review.md) for current evidence and limitations; earlier validation below is historical.
+
 ## Update — 30 November 2026
 
 Source/ZIP package imports skip same/newer installed versions and recover from documented Microsoft customization locks. Failed deployments can retry from History in their original environment/order with original ZIPs. See [import recovery](import-recovery.md) for current behavior and tests; earlier validation below is historical.
@@ -68,7 +72,7 @@ Anyone with write access to the folder can change its definitions. Use OS folder
 
 ## Validation and failures
 
-- Definitions require a UUID, timestamps and 1–100 distinct solution unique names. Schema version 1 source definitions require a valid HTTPS `.dynamics.com` source URL and Boolean export type. Schema version 2 ZIP definitions require `mode: file`, absolute `.zip` paths, original three- or four-part numeric version strings, Boolean per-file types and SHA-256 fingerprints. Supported source URL rules match the existing queue.
+- Definitions require a UUID, timestamps and 1–100 entries. Source definitions require distinct solution unique names; ZIP definitions require distinct numeric name/version/type identities and reject conflicting builds, types or known publishers. Schema version 1 source definitions require a valid HTTPS `.dynamics.com` source URL and Boolean export type. Schema version 2 ZIP definitions require `mode: file`, absolute `.zip` paths, original three- or four-part numeric version strings, Boolean per-file types and SHA-256 fingerprints. Supported source URL rules match the existing queue.
 - Each definition is at most 128 KiB. Listing refuses more than 500 definition files; saving a new definition checks that capacity. Concurrent creators in separate clients can still exceed this listing limit; split the library into smaller folders if that occurs.
 - Reads are bounded, skip invalid files with visible warnings and reject symbolic-link files and mismatched filename/content IDs. Folder trust and permissions remain necessary; this is not a hardened filesystem boundary against a hostile local writer.
 - Every saved source solution must still exist as an accessible unmanaged solution with a current ID/version. Missing source access or a missing solution stops loading the whole package; no partial queue is returned.

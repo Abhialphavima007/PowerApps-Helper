@@ -1,5 +1,9 @@
 # Teams deployment connector
 
+## Update — 2 December 2026 (unreleased)
+
+Temporary workflow failures allow later scheduled progress updates with fresh observations. Persistent access/configuration errors pause periodic requests. Failed request counts, acceptance time and run timing now persist into deployment History, including late status updates. Yesterday's saved workflow failure was confirmed, but its exact delivery and periodic timing remain uncertain. See [version, access and notification review](version-access-notification-review.md) for evidence and remaining checks.
+
 Connector revision **1.4.1**, payload contracts **1 and 2**, MCP contract **1.1.0** (compatible additive groupLink). Local implementation for PowerApps Helper **0.1.5**; no new dependencies, installer, release or live message.
 
 **Teams notifications use Settings only.** Choose private people, one existing group chat, one channel, or any combination. The recommended connection uses a Teams workflow, with optional direct Microsoft Graph messaging. The live workflow in **Abhinav Research** is **on**, with its native signed Teams webhook and existing bound connection preserved. On 26 November 2026, its destination routing was extended and exact saved-definition readback verified. Actual group/channel delivery remains unverified.
@@ -57,9 +61,9 @@ Helper owns the timer while the app is open. The workflow responds to incoming u
 
 Local requests are queued in order; pending progress is coalesced and skipped when a run finishes. Actual delivery can be delayed by offline/sleep, sign-in, cloud processing or throttling. Cloud workflow runs can overlap and reorder messages. Export and subsequent import have separate run IDs. Cards include solution/version, source → destination, initiator, current stage/update, run ID and timestamps. Multi-line details remain within a bounded text-only Helper card.
 
-Notification failure does not change the deployment outcome. Settings shows retained reporting summaries. workflow_accepted means HTTP acceptance only; recipients remain delivery_unconfirmed until checked in flow history. Graph accepted means API acceptance, not that a person read a message. History stores an initial summary; Settings shows later summaries during the app session.
+Notification failure does not change the deployment outcome. Settings shows retained reporting summaries. workflow_accepted means HTTP acceptance only; recipients remain delivery_unconfirmed until checked in flow history. Graph accepted means API acceptance, not that a person read a message. History stores the summary and receives later updates for its run; Settings also shows later summaries during the app session. Failed request counts and warnings remain visible after later HTTP acceptance.
 
-No uncertain/failed message is retried automatically. Workflow failure suppresses periodic requests; a distinct completion/failure event is still attempted once. Recipient actions have retryPolicy none. Graph failures stop later messages to that destination while other destinations continue. Check Teams/run history before restarting after an ambiguous timeout. Multiple recipients/runs, partial sends, duplicate triggers and replay remain risks. Durable cloud delivery/deduplication and production throughput are not implemented or measured.
+No uncertain/failed message is replayed automatically. Network/timeout and HTTP 408/429/5xx failures allow a later timer tick to send a fresh progress event. Persistent workflow errors pause periodic requests; a distinct completion/failure event is still attempted once. Recipient actions have retryPolicy none. Graph failures stop later messages to that destination while other destinations continue. Check Teams/run history before restarting after an ambiguous timeout. Multiple recipients/runs, partial sends, duplicate triggers and replay remain risks. Durable cloud delivery/deduplication and production throughput are not implemented or measured.
 
 ## Connection, consent and credentials
 
