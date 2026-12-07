@@ -459,6 +459,20 @@ tr:hover td { background: var(--panel-2); }
 .sign-in-code { padding: 16px; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; text-align: center; font-size: 28px; font-family: ui-monospace, monospace; font-weight: 700; letter-spacing: .15em; user-select: all; }
 .sign-in-address { font-size: 13px; }
 .sign-in-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; margin-top: 16px; }
+.client-access-dialog { width: min(540px, calc(100vw - 48px)); max-height: calc(100vh - 48px); overflow-y: auto; }
+.client-access-fields { border: 0; padding: 0; margin: 0; min-width: 0; }
+.client-access-fields > label { margin-top: 14px; }
+.client-access-choice { margin: 18px 0; padding: 14px; border: 1px solid var(--border); border-radius: 8px; }
+.client-access-choice legend { padding: 0 6px; font-weight: 600; }
+.client-access-choice label { display: flex; gap: 9px; align-items: center; margin: 8px 0; }
+.client-access-choice input { width: auto; margin: 0; }
+.client-access-vpn-confirmation { margin-top: 18px; }
+.client-access-vpn-confirmation label { display: flex; gap: 9px; align-items: center; }
+.client-access-vpn-confirmation input { width: auto; margin: 0; flex-shrink: 0; }
+.client-access-dialog .muted { font-size: 12px; }
+.account-client-access { margin-top: 12px; }
+.account-client-access p { font-size: 12px; margin: 4px 0; }
+.account-card-actions { flex-wrap: wrap; }
 
 /* Deployment notifications remain visible in-app when native alerts are unavailable. */
 .deployment-toast {
@@ -692,6 +706,95 @@ tr:hover td { background: var(--panel-2); }
 .settings-page .credential-controls { flex-wrap: wrap; }
 .settings-page .credential-controls input { flex-basis: 240px; }
 .settings-page .storage-client { margin: 24px 0; }
+/* Azure DevOps: separate feature navigation and two-step archive setup. */
+.devops-intro { margin: 0 0 20px; }
+.devops-nav { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-bottom: 24px; }
+.devops-nav button {
+  display: grid; gap: 6px; padding: 16px; border: 1px solid var(--border); border-radius: 12px;
+  background: var(--radio-bg); color: var(--text); font: inherit; text-align: left; cursor: pointer;
+}
+.devops-nav button b { font-size: 14px; font-weight: 650; }
+.devops-nav button span { color: var(--muted); font-size: 12px; line-height: 1.5; }
+.devops-nav button:hover { border-color: var(--accent); }
+.devops-nav button.active { background: var(--radio-selected); border-color: var(--step-active-border); }
+.devops-nav button.active b { color: var(--accent); }
+.devops-nav button:focus-visible, .repository-settings .btn:focus-visible, .repository-destination .btn:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 3px;
+}
+.devops-setup-step { padding: 20px; margin-bottom: 20px; border: 1px solid var(--border); border-radius: 14px; }
+.devops-step-heading { display: grid; grid-template-columns: 30px minmax(0, 1fr); gap: 12px; align-items: start; margin-bottom: 20px; }
+.devops-step-number {
+  display: grid; place-items: center; width: 30px; height: 30px; border-radius: 50%;
+  background: var(--radio-selected); color: var(--accent); font-size: 13px; font-weight: 650;
+}
+.settings-page .devops-step-heading h3 { margin: 1px 0 6px; }
+.settings-page .devops-step-heading .muted { margin: 0; }
+.devops-form { display: grid; gap: 16px; }
+.devops-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.devops-form-grid > div, .repository-fields > div { min-width: 0; }
+.devops-field-help { margin: 6px 0 0; color: var(--muted); font-size: 12px; line-height: 1.6; }
+.devops-form .repository-actions { margin-top: 0; }
+.devops-connections { list-style: none; padding: 0; margin: 0 0 16px; display: grid; gap: 10px; }
+.devops-organization-heading { flex-wrap: wrap; margin-bottom: 12px; }
+.devops-organization-heading h4 { flex: 1; margin: 0; font-size: 13px; }
+.devops-connections li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px; padding: 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--radio-bg); }
+.devops-connection-details { display: grid; flex: 1 1 200px; gap: 5px; min-width: 0; overflow-wrap: anywhere; }
+.devops-connection-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.devops-connection-actions .btn.danger { background: var(--error-bg); background-image: none; color: var(--error-text); border-color: var(--error-border); }
+.devops-connections b { font-size: 13px; font-weight: 600; }
+.devops-connections span { color: var(--muted); font-size: 12px; line-height: 1.5; }
+.devops-connections .btn { flex: none; }
+.repository-settings .devops-token-editor, .repository-settings .devops-delete-confirmation { margin: 16px 0; padding: 16px; border: 1px solid var(--border); border-radius: 10px; background: var(--radio-bg); }
+.devops-delete-confirmation p { margin: 0 0 8px; font-size: 13px; line-height: 1.6; }
+.devops-token-help { padding: 0; border: 0; }
+.devops-client-picker { max-width: 400px; }
+.devops-empty { margin: 0; padding: 14px 16px; border-radius: 10px; background: var(--radio-bg); color: var(--muted); font-size: 12px; line-height: 1.6; }
+.devops-preview { margin-top: 22px; }
+.devops-activity > summary .pill { margin-left: 8px; }
+.repository-destination { margin: 16px 0; }
+.repository-destination-settings { margin-bottom: 0; }
+.repository-config[hidden] { display: none !important; }
+.repository-config .repository-destination { margin: 0; }
+.repository-deploy-summary { margin: 16px 0; }
+.repository-default-help { flex-basis: 100%; margin: 0; }
+.repository-destination .repository-toggle { display: flex; align-items: flex-start; gap: 11px; margin: 0; cursor: pointer; font-size: 13px; }
+.repository-destination .repository-toggle input[type='checkbox'] { width: 17px; height: 17px; flex: 0 0 17px; margin: 2px 0 0; padding: 0; }
+.repository-destination .repository-toggle span { display: grid; gap: 5px; min-width: 0; }
+.repository-destination .repository-toggle b { color: var(--text); font-weight: 600; line-height: 1.5; }
+.repository-destination .repository-toggle small { color: var(--muted); font-size: 12px; font-weight: 400; line-height: 1.5; }
+.repository-destination .repository-toggle:has(input:disabled) { cursor: not-allowed; }
+.repository-default-summary { display: grid; gap: 5px; padding: 13px 16px; border: 1px solid var(--border); border-radius: 10px; background: var(--radio-bg); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.repository-default-summary span { color: var(--muted); }
+.repository-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin-top: 18px; }
+.repository-combobox { position: relative; }
+.repository-combobox-field { display: flex; align-items: center; border: 1px solid var(--field-border); border-radius: 12px; background: var(--field-bg); box-shadow: var(--field-shadow); }
+:root .repository-combobox-field input { flex: 1; min-width: 0; border: 0; background: transparent; box-shadow: none; }
+.repository-combobox-field:focus-within { border-color: var(--accent); outline: 3px solid var(--focus-ring); outline-offset: 1px; }
+:root .repository-combobox-field input:focus { outline: none; }
+.repository-combobox-field button { align-self: stretch; padding: 0 13px; border: 0; border-radius: 0 12px 12px 0; background: transparent; color: var(--text); cursor: pointer; font-size: 16px; }
+.repository-combobox-field:has(input:disabled) { background: var(--disabled-bg); border-color: var(--border); }
+.repository-combobox-field button:disabled { color: var(--muted); cursor: not-allowed; }
+.repository-combobox-popup { position: absolute; z-index: 10; top: calc(100% + 4px); left: 0; right: 0; max-height: 250px; overflow-y: auto; padding: 4px; border: 1px solid var(--border); border-radius: 14px; background: var(--panel); box-shadow: var(--popup-shadow); }
+.repository-combobox-popup button { display: block; width: 100%; padding: 10px; border: 0; border-radius: 9px; background: transparent; color: var(--text); text-align: left; overflow-wrap: anywhere; cursor: pointer; }
+.repository-combobox-popup button.active, .repository-combobox-popup button:hover { background: var(--panel-2); }
+.repository-combobox-popup button[aria-selected="true"] { font-weight: 600; }
+.repository-combobox-popup button.repository-combobox-clear { color: var(--muted); }
+.repository-combobox-empty { margin: 0; padding: 10px; color: var(--muted); }
+.repository-client-folder { grid-column: 1 / -1; }
+.repository-folder-preview { margin: 16px 0; padding: 14px 16px; border: 1px solid var(--border); border-radius: 10px; background: var(--radio-bg); }
+.repository-folder-preview b { font-size: 12px; font-weight: 600; }
+.repository-folder-preview pre { margin: 10px 0; font-size: 12px; line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; }
+.repository-folder-preview p { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.6; }
+.repository-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 14px; }
+@media (max-width: 1050px) {
+  .devops-form-grid, .repository-fields { grid-template-columns: 1fr; }
+}
+@media (max-width: 560px) {
+  .devops-nav { grid-template-columns: 1fr; }
+  .devops-setup-step { padding: 14px; }
+  .devops-connections li { align-items: flex-start; flex-direction: column; gap: 10px; }
+  .devops-connection-details { flex-basis: auto; }
+}
 .deployment-fields { border: 0; margin: 0; padding: 0; min-width: 0; }
 .deployment-queue { list-style: none; padding: 0; margin: 16px 0; }
 .deployment-queue .queue-item { display: flex; align-items: center; flex-wrap: wrap; gap: 14px; padding: 14px; margin-bottom: 8px; border: 1px solid var(--border); border-radius: 12px; background: var(--radio-bg); }

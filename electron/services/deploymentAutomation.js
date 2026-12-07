@@ -112,6 +112,7 @@ function createDeploymentAutomation({ auth, getSettings, userDataPath, notify = 
 
   async function request(config, rel, { method = 'GET', body } = {}) {
     const token = await auth.getTokenSilent(config.environmentUrl, config.accountId);
+    await auth.assertAccess?.(config.accountId, { fresh: method !== 'GET' });
     const response = await fetchImpl(config.environmentUrl + '/api/data/v9.2/' + rel, {
       method, signal: AbortSignal.timeout(15000), redirect: 'error',
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/json',

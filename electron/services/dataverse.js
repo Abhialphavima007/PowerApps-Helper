@@ -19,16 +19,19 @@ const MANAGED_UPDATE_WAIT_MS = 3 * 60 * 60 * 1000;
 
 async function request(orgUrl, relPath, { method = 'GET', body, resource, raw, timeoutMs, redirect } = {}) {
   const accountId = deploymentAccount.getStore();
+  const expectedAccountId = accountId || (await auth.status()).account?.homeAccountId;
   let token;
   try {
     token = accountId ? await auth.getTokenSilent(resource || orgUrl, accountId) : await auth.getToken(resource || orgUrl);
   } catch (error) {
+    if (error.code === 'CLIENT_ACCESS_BLOCKED') throw error;
     if (!accountId) throw error;
     const sessionError = new Error('The deployment account no longer has a valid Microsoft session for this environment. Reconnect the account, then review the queue.');
     sessionError.phase = 'authentication';
     throw sessionError;
   }
   const url = orgUrl.replace(/\/+$/, '') + relPath;
+  await auth.assertAccess(expectedAccountId, { fresh: method !== 'GET' });
   const res = await fetch(url, {
     method,
     ...(redirect ? { redirect } : {}),
@@ -209,17 +212,21 @@ async function getEntityPrimaryNameAttribute(orgUrl, entitySchemaName) {
 
 // ---- Export ----
 // Returns the exported solution as a base64 string, which we write to disk.
-async function exportSolution(orgUrl, solutionUniqueName, managed) {
+async function exportSolution(orgUrl, solutionUniqueName, managed, options = {}) {
   const data = await request(orgUrl, `/api/data/${API_VERSION}/ExportSolution`, {
     method: 'POST',
-    body: { SolutionName: solutionUniqueName, Managed: !!managed }
+    body: { SolutionName: solutionUniqueName, Managed: !!managed },
+    ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {})
   });
   return data.ExportSolutionFile; // base64
 }
 
-async function exportToFile(orgUrl, solutionUniqueName, managed, outFile) {
-  const b64 = await exportSolution(orgUrl, solutionUniqueName, managed);
-  fs.writeFileSync(outFile, Buffer.from(b64, 'base64'));
+async function exportToFile(orgUrl, solutionUniqueName, managed, outFile, options = {}) {
+  const b64 = await exportSolution(orgUrl, solutionUniqueName, managed, options);
+  if (options.maxBytes && (typeof b64 !== 'string' || b64.length > Math.ceil(options.maxBytes / 3) * 4)) throw new Error('The companion export exceeds the archive package size limit.');
+  const bytes = Buffer.from(b64, 'base64');
+  if (options.maxBytes && bytes.length > options.maxBytes) throw new Error('The companion export exceeds the archive package size limit.');
+  await fs.promises.writeFile(outFile, bytes);
   return outFile;
 }
 
@@ -296,7 +303,7 @@ async function importWaitPolicy(orgUrl, bytes, retrySameVersion = false) {
     : { importKind: 'standard', timeoutMs: IMPORT_WAIT_MS };
 }
 
-async function importOnce(orgUrl, file, { overwrite = true, publishWorkflows = true, expectedSha256, retrySameVersion = false } = {}, onProgress) {
+async function importOnce(orgUrl, file, { overwrite = true, publishWorkflows = true, expectedSha256, retrySameVersion = false, lifecycle } = {}, onProgress) {
   let bytes;
   try { bytes = fs.readFileSync(file); }
   catch (error) {
@@ -339,11 +346,18 @@ async function importOnce(orgUrl, file, { overwrite = true, publishWorkflows = t
     if (error.status && ![401, 403].includes(error.status) && installation.isInstallationBusy(error.message, error.responseError?.code)) {
       return { ok: false, error: error.message, importJobId, importRejected: true, phase: 'installation' };
     }
-    return { ...await importFailure(orgUrl, importJobId, error), ...waitDetails, importAccepted: false };
+    return { ...await importFailure(orgUrl, importJobId, error), ...waitDetails, importAccepted: false,
+      ...(!error.status ? { submissionUnknown: true, phase: 'importTimeout' } : {}) };
   };
 
   // Prefer the async message; fall back to synchronous ImportSolution.
   let asyncOperationId = null;
+  // Persist intent before the POST. An accepted observer must never cause resubmission.
+  await lifecycle?.beforeSubmit?.({ importJobId, sha256: waitDetails.sha256 });
+  const accepted = async details => {
+    try { await lifecycle?.accepted?.({ importJobId, ...details }); }
+    catch { /* Archive recovery is independent of the accepted import. */ }
+  };
   try {
     report(null, policy.importKind === 'managedUpdate'
       ? 'Managed solution already exists in the target. Waiting up to 3 hours for this update import; Microsoft installation is checked separately.'
@@ -351,6 +365,7 @@ async function importOnce(orgUrl, file, { overwrite = true, publishWorkflows = t
     report(2, 'Uploading package & queueing import…');
     const r = await request(orgUrl, `/api/data/${API_VERSION}/ImportSolutionAsync`, { method: 'POST', body });
     asyncOperationId = r.AsyncOperationId || r.asyncoperationid;
+    await accepted({ asyncOperationId, synchronous: false });
   } catch (e) {
     if (e.status === 404) {
       report(null, 'Async import unavailable; importing synchronously (this can take a while)…');
@@ -360,6 +375,7 @@ async function importOnce(orgUrl, file, { overwrite = true, publishWorkflows = t
         return rejected(error);
       }
       report(100, 'Import completed.');
+      await accepted({ asyncOperationId: null, synchronous: true });
       return { ok: true, importJobId, importAccepted: true, ...waitDetails };
     }
     return rejected(e);

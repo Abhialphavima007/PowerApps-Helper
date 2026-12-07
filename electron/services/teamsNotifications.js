@@ -183,6 +183,7 @@ function createTeamsNotifications({ auth, credentials, getSettings, notify, onSt
       } finally { clearTimeout(timer); }
     }
     if (run && !allowed(run)) throw new Error('Teams notifications were disabled.');
+    await auth.assertAccess?.(accountId, { fresh: !!body });
     try {
       const timeout = AbortSignal.timeout(15000);
       const response = await fetch(GRAPH + route, { method: body ? 'POST' : 'GET', redirect: 'error',
@@ -369,6 +370,8 @@ function createTeamsNotifications({ auth, credentials, getSettings, notify, onSt
               groupChats: run.destinations.filter(dest => dest.group).map(dest => dest.group.chatId),
               channels: run.destinations.filter(dest => dest.channel).map(dest => dest.channel)
             } : {}) } : undefined;
+          await auth.assertAccess?.(run.accountId, { fresh: true });
+          if (!allowed(run)) return;
           await workflow.post(run.workflow.url, message(run, kind, update).text, run.controller.signal, helper);
           if (run.cancelled) return;
           run.sent += 1;
@@ -378,7 +381,7 @@ function createTeamsNotifications({ auth, credentials, getSettings, notify, onSt
         } catch (error) {
           if (run.cancelled) return;
           run.failedRequests += 1;
-          run.workflowFailed = error.retryable !== true;
+          run.workflowFailed = error.code === 'CLIENT_ACCESS_BLOCKED' ? false : error.retryable !== true;
           run.destinations.forEach(dest => { dest.state = 'delivery_unconfirmed'; });
           problem(run, error);
         }

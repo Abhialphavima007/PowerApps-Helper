@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { api } from '../api.js';
 import WorkItemDetails from '../components/WorkItemDetails.jsx';
+import ArchiveStatus from '../components/ArchiveStatus.jsx';
 
 export default function HistoryView() {
   const [items, setItems] = useState([]);
@@ -324,6 +325,7 @@ function QueueDetails({ d, openSolution, returnFocusIndex }) {
 function SolutionDetails({ d }) {
   const deps = d.dependencies || [];
   return <>
+      <ArchiveStatus archive={d.archive} />
       <div className="grid2" style={{ marginBottom: 14 }}>
         {d.package && <><div className="k">Predefined package</div><div>{d.package.name}</div></>}
         <div className="k">When</div><div>{d.createdAt ? new Date(d.createdAt).toLocaleString() : 'Not started / not recorded'}</div>

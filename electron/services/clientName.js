@@ -42,6 +42,8 @@ async function lookupTenantName(account) {
         if (!token || controller.signal.aborted) return null;
         let url = 'https://management.azure.com/tenants?api-version=2022-12-01';
         for (let page = 0; page < 10 && url; page++) {
+          await auth.assertAccess(account.homeAccountId);
+          if (controller.signal.aborted) return null;
           const response = await fetch(url, {
             headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
             signal: controller.signal, redirect: 'error'

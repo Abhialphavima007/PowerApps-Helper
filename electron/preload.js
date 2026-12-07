@@ -18,6 +18,14 @@ contextBridge.exposeInMainWorld('api', {
   env: {
     list: () => ipcRenderer.invoke('env:list')
   },
+  clientAccess: {
+    info: () => ipcRenderer.invoke('clientAccess:info'),
+    save: (draft) => ipcRenderer.invoke('clientAccess:save', draft),
+    check: (id) => ipcRenderer.invoke('clientAccess:check', id),
+    assign: (accountId, tenantId, clientId) => ipcRenderer.invoke('clientAccess:assign', { accountId, tenantId, clientId }),
+    chooseVpn: (id) => ipcRenderer.invoke('clientAccess:chooseVpn', id),
+    openVpn: (id) => ipcRenderer.invoke('clientAccess:openVpn', id)
+  },
   solution: {
     list: (orgUrl) => ipcRenderer.invoke('solution:list', orgUrl)
   },
@@ -51,6 +59,29 @@ contextBridge.exposeInMainWorld('api', {
   },
   oneDrive: {
     connect: () => ipcRenderer.invoke('onedrive:connect')
+  },
+  repositories: {
+    info: clientKey => ipcRenderer.invoke('repositories:info', clientKey),
+    add: draft => ipcRenderer.invoke('repositories:add', draft),
+    update: (id, draft) => ipcRenderer.invoke('repositories:update', id, draft),
+    remove: id => ipcRenderer.invoke('repositories:remove', id),
+    replaceToken: (id, token) => ipcRenderer.invoke('repositories:token', id, token),
+    clearDefault: draft => ipcRenderer.invoke('repositories:clearDefault', draft),
+    refresh: id => ipcRenderer.invoke('repositories:refresh', id),
+    projects: id => ipcRenderer.invoke('repositories:projects', id),
+    list: (id, project) => ipcRenderer.invoke('repositories:repositories', id, project),
+    branches: draft => ipcRenderer.invoke('repositories:branches', draft),
+    saveDefault: draft => ipcRenderer.invoke('repositories:default', draft)
+  },
+  archives: {
+    list: () => ipcRenderer.invoke('archives:list'),
+    get: id => ipcRenderer.invoke('archives:get', id),
+    retry: id => ipcRenderer.invoke('archives:retry', id),
+    onStatus: cb => {
+      const listener = (_event, data) => cb(data);
+      ipcRenderer.on('archives:status', listener);
+      return () => ipcRenderer.removeListener('archives:status', listener);
+    }
   },
   ai: {
     providers: () => ipcRenderer.invoke('ai:providers'),

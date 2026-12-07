@@ -16,8 +16,10 @@ async function token() {
 }
 
 async function gfetch(pathOrUrl, { method = 'GET', body, headers = {}, absolute } = {}) {
+  const accountId = (await auth.status()).account?.homeAccountId;
   const t = await token();
   const url = absolute ? pathOrUrl : GRAPH + pathOrUrl;
+  await auth.assertAccess(accountId, { fresh: method !== 'GET' });
   const res = await fetch(url, {
     method,
     headers: { Authorization: `Bearer ${t}`, ...headers },
@@ -76,8 +78,10 @@ async function ensureFolders(remotePath) {
 // Upload a Buffer to /me/drive/root:/<remotePath> using an upload session
 // (works for large solution files). Reports percent via onProgress.
 async function uploadBuffer(remotePath, buffer, onProgress) {
+  const accountId = (await auth.status()).account?.homeAccountId;
   await ensureFolders(remotePath);
   const t = await token();
+  await auth.assertAccess(accountId, { fresh: true });
   const sessRes = await fetch(
     `${GRAPH}/me/drive/root:/${encodePath(remotePath)}:/createUploadSession`,
     {
@@ -95,6 +99,7 @@ async function uploadBuffer(remotePath, buffer, onProgress) {
   while (start < total) {
     const end = Math.min(start + UPLOAD_CHUNK, total);
     const slice = buffer.subarray(start, end);
+    await auth.assertAccess(accountId, { fresh: true });
     const r = await fetch(uploadUrl, {
       method: 'PUT',
       headers: {
@@ -110,7 +115,7 @@ async function uploadBuffer(remotePath, buffer, onProgress) {
       if (onProgress) onProgress(100);
     } else {
       const txt = await r.text();
-      try { await fetch(uploadUrl, { method: 'DELETE' }); } catch {}
+      try { await auth.assertAccess(accountId, { fresh: true }); await fetch(uploadUrl, { method: 'DELETE' }); } catch {}
       throw new Error('OneDrive upload failed: ' + r.status + ' ' + txt);
     }
     start = end;

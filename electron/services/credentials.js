@@ -32,7 +32,7 @@ function write(data) {
 }
 
 function assertName(name) {
-  if (!NAMES.includes(name) && !PRIVATE_NAMES.includes(name)) throw new Error('Unknown credential type.');
+  if (!NAMES.includes(name) && !PRIVATE_NAMES.includes(name) && !/^azureRepos:[0-9a-f-]{36}$/.test(name)) throw new Error('Unknown credential type.');
 }
 
 function save(name, value) {

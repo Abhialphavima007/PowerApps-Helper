@@ -25,11 +25,17 @@ async function timed(promise, ms, message) {
 
 async function withSourceMcp(sourceUrl, action) {
   const origin = sourceOrigin(sourceUrl);
+  const accountId = (await auth.status()).account?.homeAccountId;
   // The environment-hosted endpoint requires its own allowed client application.
   // The token belongs to the active PowerApps Helper user, not a CLI profile.
   const token = await auth.getMcpToken(origin);
   const transport = new StreamableHTTPClientTransport(new URL(origin + '/api/mcp'), {
-    requestInit: { headers: { Authorization: 'Bearer ' + token } }
+    requestInit: { headers: { Authorization: 'Bearer ' + token } },
+    fetch: async (input, options = {}) => {
+      const method = options.method || input?.method || 'GET';
+      await auth.assertAccess(accountId, { fresh: method !== 'GET' });
+      return fetch(input, { ...options, redirect: 'error' });
+    }
   });
   const client = new Client({ name: 'powerapps-helper-deployment-agent', version: require('../../package.json').version }, { capabilities: {} });
   try {

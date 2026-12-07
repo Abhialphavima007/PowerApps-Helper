@@ -2,9 +2,11 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api.js';
 import WorkItemDetails from '../components/WorkItemDetails.jsx';
 import FullscreenSummary from '../components/FullscreenSummary.jsx';
+import RepositoryDestination from '../components/RepositoryDestination.jsx';
+import ArchiveStatus from '../components/ArchiveStatus.jsx';
 
 const STEPS = [
-  { key: 'config', label: 'Configure', hint: 'Source, target, type' },
+  { key: 'config', label: 'Configure', hint: 'Solution & repository' },
   { key: 'analyze', label: 'Review', hint: 'Dependencies & notes' },
   { key: 'deploy', label: 'Deploy', hint: 'Import to target' }
 ];
@@ -167,7 +169,7 @@ function QueueList({ items, statuses = {}, validationIssues = [], editable = fal
   </ol>;
 }
 
-export default function DeployView({ account, envs, envLoading, envError, refreshEnvs, providers }) {
+export default function DeployView({ account, envs, envLoading, envError, refreshEnvs, providers, active = true }) {
   const [mode, setMode] = useState('source'); // 'source' | 'file' | 'predefined'
   const [selectionMode, setSelectionMode] = useState('single');
   const multiple = mode === 'predefined' || selectionMode === 'multiple';
@@ -228,6 +230,10 @@ export default function DeployView({ account, envs, envLoading, envError, refres
   const [importResult, setImportResult] = useState(null);
   const [record, setRecord] = useState(null);
   const [gitCommit, setGitCommit] = useState(false);
+  const [archive, setArchive] = useState(null);
+  const [archiveDraftId, setArchiveDraftId] = useState(0);
+  const archiveReady = !!archive?.loaded && archive.accountId === account?.homeAccountId &&
+    archive.tenantId === account?.tenantId && (!archive.enabled || archive.ready);
 
   useEffect(() => { setProvider(providers.foundry ? 'foundry' : providers.openai ? 'openai' : providers.claude ? 'claude' : providers.grok ? 'grok' : providers.gemini ? 'gemini' : 'template'); }, [providers]);
   useEffect(() => { setNotes(null); setNotesWarning(''); }, [mode, sourceUrl, targetUrl, solutionName, filePath]);
@@ -403,7 +409,7 @@ export default function DeployView({ account, envs, envLoading, envError, refres
     targetUrl, targetEnv: envName(envs, targetUrl), items: queueItems,
     exportManaged: sourceMode ? deployType === 'managed' : queueItems.every(item => item.exportManaged), overwrite: forceOverwrite, publishChanges,
     description, workItems, workItemDetails, workItemSummary: workSummary, notes: effectiveNotes,
-    gitCommit, useAgent
+    gitCommit, useAgent, archive: sourceMode ? archive : null
   });
   const reviewQueue = async () => {
     if (busy || !canReviewQueue) return;
@@ -417,7 +423,7 @@ export default function DeployView({ account, envs, envLoading, envError, refres
     finally { setBusy(false); }
   };
   const runQueue = async useAgent => {
-    if (busy || !canReviewQueue) return;
+    if (busy || !canReviewQueue || sourceMode && !archiveReady) return;
     setError(''); setQueueResult(null); setQueueStatuses({}); setProgress({}); setBusy(true);
     queueRequest.current = crypto.randomUUID();
     try {
@@ -589,7 +595,7 @@ export default function DeployView({ account, envs, envLoading, envError, refres
   };
 
   const runDeploy = async () => {
-    if (busy || !routeVerified) return;
+    if (busy || !routeVerified || mode === 'source' && !archiveReady) return;
     setError(''); setBusy(true); resetProgress(['import', 'publish']); setImportResult(null);
     try {
       const r = await api.deploy.importSolution({
@@ -599,7 +605,9 @@ export default function DeployView({ account, envs, envLoading, envError, refres
         solutionUniqueName: mode === 'source' ? solutionName : analysis.inspection?.uniqueName,
         version: mode === 'source' ? version : analysis.inspection?.version, description, notes: effectiveNotes,
         solutionName: mode === 'file' ? (analysis?.inspection?.uniqueName || filePath.split(/[\\/]/).pop()) : (selectedSolution?.friendlyName || solutionName),
-        overwrite: forceOverwrite, publishChanges, exportManaged: managed
+        overwrite: forceOverwrite, publishChanges, exportManaged: managed,
+        expectedSha256: analysis.sha256,
+        accountId: account?.homeAccountId, archive: mode === 'source' ? archive : null
       });
       setImportResult(r);
       const rec = await api.deploy.record({
@@ -615,7 +623,7 @@ export default function DeployView({ account, envs, envLoading, envError, refres
         notes: effectiveNotes, status: r.ok ? 'success' : 'failed', warning: [r.warning, analysis.stored?.warning].filter(Boolean).join(' ') || null, error: r.ok ? null : r.error,
         importCompleted: r.importCompleted, importJobId: r.importJobId, phase: r.phase,
         skipped: r.skipped, installedVersion: r.installedVersion, message: r.message, sha256: r.sha256,
-        importAccepted: r.importAccepted,
+        importAccepted: r.importAccepted, archive: r.archive,
         overwrite: forceOverwrite, publishChanges,
         runId: r.runId, reporting: r.reporting, teamsNotifications: r.teamsNotifications, teams: r.teams
       });
@@ -628,7 +636,7 @@ export default function DeployView({ account, envs, envLoading, envError, refres
   };
 
   const runAgent = async () => {
-    if (busy || !canAnalyzeSource) return;
+    if (busy || !canAnalyzeSource || !archiveReady) return;
     const snapshot = {
       mode: 'source',
       accountId: account?.homeAccountId,
@@ -650,7 +658,9 @@ export default function DeployView({ account, envs, envLoading, envError, refres
       workItemSummary: workSummary,
       notes: effectiveNotes,
       gitCommit,
+      archive,
       deferExport: !analysis,
+      sha256: analysis?.sha256,
       analysis
     };
     setError(''); setBusy(true); resetProgress(STAGE_ORDER); setImportResult(null); setRecord(null);
@@ -680,6 +690,8 @@ export default function DeployView({ account, envs, envLoading, envError, refres
     setSourceUrl(''); setTargetUrl(''); setSolutions([]); setSolLoading(false);
     setSolutionName(''); setVersion(''); setDeployType('managed');
     setPublishChanges(true); setForceOverwrite(true); setGitCommit(false);
+    setArchive(null);
+    setArchiveDraftId(previous => previous + 1);
     setDescription(''); setWorkItems(''); setWorkItemDetails(null); setWorkItemError('');
     setWorkItemLoading(false); setWorkItemProgress(null); setWorkSummary('');
     setSummaryExpanded(false); setSummaryBusy(false); setSummaryProgress(null);
@@ -892,6 +904,19 @@ export default function DeployView({ account, envs, envLoading, envError, refres
             </div>
           </section>}
 
+          </fieldset>
+        </div>
+      )}
+
+      {/* Keep one chooser mounted so navigation preserves this deployment's destination. */}
+      <div className="card repository-config" hidden={step !== 'config' || !sourceMode || !packageItems.length}>
+        <RepositoryDestination key={`${account?.homeAccountId}:${account?.tenantId}:${archiveDraftId}`} value={archive} onChange={setArchive} active={active && sourceMode} disabled={busy || !!importResult || !!queueResult} available={sourceMode} sourceName={envName(envs, sourceUrl)} targetName={envName(envs, targetUrl)} />
+      </div>
+
+      {step === 'config' && (
+        <div className="card">
+          <fieldset className="deployment-fields" disabled={busy}>
+          <h3>Deployment details</h3>
           <div style={{ marginTop: 14 }}>
             <label>Related work items / references (optional)</label>
             <div className="row" style={{ alignItems: 'center' }}>
@@ -1000,14 +1025,16 @@ export default function DeployView({ account, envs, envLoading, envError, refres
           <label htmlFor="queue-deploy-notes">Deployment notes</label>
           <textarea id="queue-deploy-notes" disabled={busy} value={effectiveNotes} onChange={event => setNotes(event.target.value)} />
           <Checkbox label="Commit artifacts + notes to local git" checked={gitCommit} onChange={setGitCommit} disabled={busy} />
+          {sourceMode && <RepositoryDestinationSummary value={archive} ready={archiveReady} disabled={busy} onEdit={() => setStep('config')} />}
           <div className="right deploy-actions">
             <button className="btn secondary" disabled={busy} onClick={() => setStep(queueItems.every(item => item.analysis) ? 'analyze' : 'config')}>← Back</button>
-            {sourceMode && <button className="btn agent-button" disabled={busy || !canReviewQueue} onClick={() => runQueue(true)}>Deploy queue with agent</button>}
-            {queueItems.every(item => item.analysis) && <button className="btn" disabled={busy || !canReviewQueue} onClick={() => runQueue(false)}>{busy ? <span className="spin" /> : 'Import queue to target'}</button>}
+            {sourceMode && <button className="btn agent-button" disabled={busy || !canReviewQueue || !archiveReady} onClick={() => runQueue(true)}>Deploy queue with agent</button>}
+            {queueItems.every(item => item.analysis) && <button className="btn" disabled={busy || !canReviewQueue || sourceMode && !archiveReady} onClick={() => runQueue(false)}>{busy ? <span className="spin" /> : 'Import queue to target'}</button>}
           </div>
         </>}
         {(busy || activeStages.length > 0) && <ProgressPanel stages={activeStages} progress={progress} />}
         {queueResult && <div className={'alert ' + (queueResult.ok ? 'info' : 'err')}>
+          {queueResult.results?.filter(result => result.archive).map(result => <ArchiveStatus key={result.archive.id} archive={result.archive} />)}
           <b>{queueResult.ok ? '✔ Deployment queue completed' : '✕ Deployment queue stopped'}</b>
           <p>{queueResult.completed || 0} of {queueResult.total || queueItems.length} solutions completed.</p>
           {!queueResult.ok && <>
@@ -1046,11 +1073,12 @@ export default function DeployView({ account, envs, envLoading, envError, refres
             <textarea id="agent-deployment-notes" value={effectiveNotes} onChange={(event) => setNotes(event.target.value)} placeholder="Your change summary appears here. You can edit these notes before starting the agent." />
           </div>}
           <Checkbox label="Commit artifact + notes to local git" checked={gitCommit} onChange={setGitCommit} />
+          {mode === 'source' && <RepositoryDestinationSummary value={archive} ready={archiveReady} disabled={busy || !!importResult} onEdit={() => setStep('config')} />}
           {!importResult && (
             <div className="right deploy-actions">
               <button className="btn secondary" disabled={busy} onClick={() => setStep(analysis ? 'analyze' : 'config')}>← Back</button>
-              {mode === 'source' && <button className="btn agent-button" disabled={busy || !canAnalyzeSource} onClick={runAgent}>{busy ? <span className="spin" /> : 'Deploy with agent'}</button>}
-              {analysis && <button className="btn" disabled={busy || !routeVerified} onClick={runDeploy}>{busy ? <span className="spin" /> : `🚀 Import ${managed ? 'managed' : 'unmanaged'} to target`}</button>}
+              {mode === 'source' && <button className="btn agent-button" disabled={busy || !canAnalyzeSource || !archiveReady} onClick={runAgent}>{busy ? <span className="spin" /> : 'Deploy with agent'}</button>}
+              {analysis && <button className="btn" disabled={busy || !routeVerified || mode === 'source' && !archiveReady} onClick={runDeploy}>{busy ? <span className="spin" /> : `🚀 Import ${managed ? 'managed' : 'unmanaged'} to target`}</button>}
             </div>
           )}
           {mode === 'source' && !importResult && <p className="muted agent-help">The agent imports and reads missing dependencies from a failed target import. It requests approval for the exact source additions, then uses the repair connection selected in Settings, publishes, re-exports and retries for up to five repair cycles. Enable and configure dependency approval in Settings before using repairs. Package dependency warnings alone do not trigger repairs. Your route, work items, description and notes stay selected.</p>}
@@ -1070,6 +1098,7 @@ export default function DeployView({ account, envs, envLoading, envError, refres
               </div>
             </div>
           )}
+          <ArchiveStatus archive={importResult?.archive || record?.archive} />
           {importResult?.repairs?.length > 0 && <div className="agent-repairs">
             <h3>Source repair actions</h3>
             <table><thead><tr><th>Component</th><th>Method</th><th>Cycle</th></tr></thead><tbody>
@@ -1081,6 +1110,22 @@ export default function DeployView({ account, envs, envLoading, envError, refres
       {summaryExpanded && <FullscreenSummary value={description} onClose={() => setSummaryExpanded(false)} />}
     </div>
   );
+}
+
+function RepositoryDestinationSummary({ value, ready, disabled, onEdit }) {
+  return <section className="repository-deploy-summary" aria-label="Azure DevOps commit destination">
+    <h3>Azure DevOps commit destination</h3>
+    <div className="repository-default-summary">
+      {!value?.loaded ? <span>Repository settings have not loaded. Return to Configure to refresh the choices.</span>
+        : !value.enabled ? <span>Solution archives are off for this deployment.</span>
+        : <>
+          <b>{value.projectName || 'Choose project'} / {value.repositoryName || 'Choose repository'}</b>
+          <span>Branch: {value.branch?.replace('refs/heads/', '') || 'Choose branch'} · Client folder: {value.clientName || 'Choose client folder'}</span>
+          <span>{ready ? 'Managed and unmanaged packages will be committed together after successful import.' : 'Complete the destination selection in Configure before deploying.'}</span>
+        </>}
+    </div>
+    <div className="repository-actions"><button type="button" className="btn small secondary" disabled={disabled} onClick={onEdit}>Change destination</button></div>
+  </section>;
 }
 
 function ProgressPanel({ stages, progress }) {

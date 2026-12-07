@@ -5,6 +5,7 @@ import DeployView from './views/DeployView.jsx';
 import HistoryView from './views/HistoryView.jsx';
 import SettingsView from './views/SettingsView.jsx';
 import SignInPrompt from './components/SignInPrompt.jsx';
+import ClientAccessPrompt from './components/ClientAccessPrompt.jsx';
 import { applyTheme, normalizeTheme } from './theme.mjs';
 
 export default function App({ initialTheme = 'dark' }) {
@@ -40,6 +41,8 @@ export default function App({ initialTheme = 'dark' }) {
   const [busyAuth, setBusyAuth] = useState(false);
   const [authError, setAuthError] = useState('');
   const [authProgress, setAuthProgress] = useState(null);
+  const [clientPrompt, setClientPrompt] = useState(null);
+  const promptedAccounts = useRef(new Set());
   const [deploymentNotification, setDeploymentNotification] = useState(null);
   const [envs, setEnvs] = useState([]);
   const [envLoading, setEnvLoading] = useState(false);
@@ -89,6 +92,10 @@ export default function App({ initialTheme = 'dark' }) {
     setAccount(s.account);
     setAccounts(s.accounts || []);
     setAuthReady(true);
+    if (s.account && !s.account.clientAccess && !s.account.clientAccessError && !promptedAccounts.current.has(s.account.homeAccountId)) {
+      promptedAccounts.current.add(s.account.homeAccountId);
+      setClientPrompt({ kind: 'setup', account: s.account });
+    }
     return s;
   }, []);
 
@@ -121,19 +128,19 @@ export default function App({ initialTheme = 'dark' }) {
   }, [deploymentNotification]);
 
   const addAccount = async () => {
-    await connectAccount('browser');
+    if (!accountOperation.current) setClientPrompt({ kind: 'add', method: 'browser' });
   };
   const addDeviceAccount = async () => {
-    await connectAccount('deviceCode');
+    if (!accountOperation.current) setClientPrompt({ kind: 'add', method: 'deviceCode' });
   };
-  const connectAccount = async (method) => {
+  const connectAccount = async (method, profile) => {
     if (accountOperation.current) return;
     accountOperation.current = true;
     setBusyAuth(true);
     setAuthError('');
     invalidateEnvironments();
     try {
-      const r = await api.auth.add({ method });
+      const r = await api.auth.add({ method, clientId: profile.id });
       if (!r.ok) {
         setAuthError(/sign-in cancelled/i.test(r.error || '') ? '' : (r.error || 'Sign-in failed.'));
       }
@@ -172,8 +179,41 @@ export default function App({ initialTheme = 'dark' }) {
     } catch (error) { setAuthError(String(error)); }
     finally { accountOperation.current = false; setBusyAuth(false); }
   };
-  const switchAccount = id => changeAccount(() => api.auth.setActive(id));
-  const signOut = id => changeAccount(() => api.auth.signOut(id));
+  const switchAccount = id => {
+    if (accountOperation.current) return;
+    const selected = accounts.find(item => item.homeAccountId === id);
+    if (selected?.active) return;
+    if (selected && !selected.clientAccess) setClientPrompt({ kind: 'setup', account: selected });
+    else if (selected?.clientAccess?.required) setClientPrompt({ kind: 'switch', account: selected });
+    else return changeAccount(() => api.auth.setActive(id));
+  };
+  const signOut = id => {
+    if (accountOperation.current) return;
+    const nextAccount = accounts.find(item => item.homeAccountId !== id);
+    if (id === account?.homeAccountId && nextAccount?.clientAccess?.required) {
+      setClientPrompt({ kind: 'switch', account: nextAccount, removeAccountId: id });
+    } else return changeAccount(() => api.auth.signOut(id));
+  };
+  const editClientAccess = item => {
+    if (accountOperation.current) return;
+    setClientPrompt({ kind: !item.active && item.clientAccess?.required ? 'switch' : 'setup', account: item });
+  };
+  const clientReady = profile => {
+    const prompt = clientPrompt;
+    setClientPrompt(null);
+    if (prompt.kind === 'add') { void connectAccount(prompt.method, profile); return; }
+    void changeAccount(async () => {
+      if (prompt.removeAccountId) {
+        const result = await api.auth.signOut(prompt.removeAccountId);
+        if (!result.ok) return result;
+      }
+      if (!prompt.account.clientAccess) {
+        const result = await api.clientAccess.assign(prompt.account.homeAccountId, prompt.account.tenantId, profile.id);
+        if (!result.ok) return result;
+      }
+      return api.auth.setActive(prompt.account.homeAccountId);
+    });
+  };
 
   const invalidateEnvironments = () => {
     envRequest.current += 1;
@@ -242,7 +282,7 @@ export default function App({ initialTheme = 'dark' }) {
         {/* Deploy stays mounted so an in-progress export/analysis survives tab switches */}
         {signedIn && (
           <div style={{ display: tab === 'deploy' ? 'block' : 'none' }}>
-            <DeployView account={account} envs={envs} envLoading={envLoading} envError={envError} refreshEnvs={refreshEnvs} providers={providers} />
+            <DeployView account={account} envs={envs} envLoading={envLoading} envError={envError} refreshEnvs={refreshEnvs} providers={providers} active={tab === 'deploy'} />
           </div>
         )}
 
@@ -252,6 +292,7 @@ export default function App({ initialTheme = 'dark' }) {
             account={account} accounts={accounts} envs={envs} envLoading={envLoading} envError={envError} envAccess={envAccess}
             refreshEnvs={refreshEnvs}
             addAccount={addAccount} addDeviceAccount={addDeviceAccount} setSignInMethod={setSignInMethod} cancelAccount={cancelAccount} switchAccount={switchAccount} signOut={signOut} busyAuth={busyAuth} authError={authError}
+            editClientAccess={editClientAccess}
           />
         )}
         {signedIn && tab === 'settings' && <SettingsView key={`${account.homeAccountId}:${account.tenantId}`} providers={providers} onCredentialsChanged={refreshProviders} theme={theme} themeSaving={themeSaving} onThemeChange={changeTheme} />}
@@ -268,6 +309,9 @@ export default function App({ initialTheme = 'dark' }) {
         <button type="button" aria-label="Dismiss notification" onClick={() => setDeploymentNotification(null)}>×</button>
       </div>}
       {authProgress && <SignInPrompt key={authProgress.requestId} progress={authProgress} onCancel={cancelAccount} />}
+      {clientPrompt && <ClientAccessPrompt key={`${clientPrompt.kind}:${clientPrompt.account?.homeAccountId || clientPrompt.method}`}
+        account={clientPrompt.account} connecting={clientPrompt.kind === 'add'} switching={clientPrompt.kind === 'switch'}
+        onContinue={clientReady} onCancel={() => setClientPrompt(null)} />}
     </div>
   );
 }

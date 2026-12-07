@@ -3,6 +3,7 @@ import { api } from '../api.js';
 import WorkItemDetails from '../components/WorkItemDetails.jsx';
 import DeploymentAutomationSettings from '../components/DeploymentAutomationSettings.jsx';
 import TeamsSettings from '../components/TeamsSettings.jsx';
+import RepositorySettings from '../components/RepositorySettings.jsx';
 
 const AI_PROVIDERS = [
   { id: 'foundry', label: 'Azure AI Foundry', hint: 'Azure AI Foundry model API key' },
@@ -17,7 +18,7 @@ const SETTINGS_SECTIONS = [
   { id: 'reporting', label: 'Emails & approval', hint: 'Deployment reporting', icon: 'M3 5h18v14H3Z M3 5l9 7 9-7' },
   { id: 'storage', label: 'Solution storage', hint: 'Folders & OneDrive', icon: 'M3 7V4h6l3 3h9v13H3Z' },
   { id: 'ai', label: 'AI providers', hint: 'Keys & models', icon: 'm12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5Z' },
-  { id: 'devops', label: 'Azure DevOps', hint: 'Work items & access', icon: 'M6 3v12a4 4 0 0 0 4 4h8 M6 7h8a4 4 0 0 1 4 4v8 M3 3h6 M15 19h6' },
+  { id: 'devops', label: 'Azure DevOps', hint: 'Repositories & work items', icon: 'M6 3v12a4 4 0 0 0 4 4h8 M6 7h8a4 4 0 0 1 4 4v8 M3 3h6 M15 19h6' },
   { id: 'appearance', label: 'Appearance', hint: 'Light & dark mode', icon: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18Z M12 3v18' }
 ];
 
@@ -46,6 +47,7 @@ function CredentialControl({ name, label, hint, saved, draft, editing, revealed,
 
 export default function SettingsView({ providers, onCredentialsChanged, theme, themeSaving, onThemeChange }) {
   const [activeSection, setActiveSection] = useState('teams');
+  const [devopsSection, setDevopsSection] = useState('archives');
   const pageRef = useRef(null);
   const [settings, setSettings] = useState(null);
   const [clientPreference, setClientPreference] = useState(null);
@@ -328,21 +330,45 @@ export default function SettingsView({ providers, onCredentialsChanged, theme, t
 
       <section id="settings-devops" className="card" hidden={activeSection !== 'devops'} aria-labelledby="devops-settings-title">
         <h2 id="devops-settings-title">Azure DevOps</h2>
-        <p className="muted">Connect an organization to load user stories, child work items, descriptions, and comments during deployment.</p>
-        <label>Organization URL</label>
-        <input value={settings.azureDevOpsOrgUrl || ''} onChange={(event) => setSettings((current) => ({ ...current, azureDevOpsOrgUrl: event.target.value }))} onBlur={(event) => update({ azureDevOpsOrgUrl: event.target.value })} placeholder="https://dev.azure.com/your-organization" />
-        <label style={{ marginTop: 14 }}>Personal access token (Work Items: Read)</label>
-        <CredentialControl name="azureDevOps" label="Azure DevOps" hint="Paste access token" saved={!!credentialStatus.azureDevOps} draft={draftKeys.azureDevOps || ''} editing={!!editingKeys.azureDevOps} revealed={revealedKeys.azureDevOps} busy={credentialBusy} revealBusy={revealBusy === 'azureDevOps'} onChange={(value) => setDraftKeys((current) => ({ ...current, azureDevOps: value }))} onSave={() => saveCredential('azureDevOps')} onRemove={() => removeCredential('azureDevOps')} onReveal={() => revealCredential('azureDevOps')} onHide={() => hideCredential('azureDevOps')} onReplace={() => { hideCredential('azureDevOps'); setEditingKeys((current) => ({ ...current, azureDevOps: true })); }} onCancel={() => { setDraftKeys((current) => ({ ...current, azureDevOps: '' })); setEditingKeys((current) => ({ ...current, azureDevOps: false })); }} />
-        <p className="muted" style={{ marginBottom: 0 }}>The token stays on this computer in encrypted storage. It is sent only to the configured Azure DevOps organization.</p>
-        <div style={{ marginTop: 18 }}>
-          <label>Preview user stories or work items (separate IDs with commas)</label>
-          <div className="credential-controls">
-            <input value={previewReference} onChange={(event) => setPreviewReference(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && previewReference.trim()) previewWorkItem(); }} placeholder="AB#1234, 5678, 9012" />
-            <button className="btn small secondary" disabled={!previewReference.trim() || previewBusy} onClick={previewWorkItem}>{previewBusy ? <span className="spin" /> : 'Fetch details'}</button>
+        <p className="muted devops-intro">Choose what you want to connect. Each feature uses its own access token.</p>
+        <nav className="devops-nav" aria-label="Azure DevOps features">
+          <button type="button" className={devopsSection === 'archives' ? 'active' : ''} aria-pressed={devopsSection === 'archives'} aria-controls="devops-archives" onClick={() => setDevopsSection('archives')}>
+            <b>Solution archives</b><span>Save deployment packages to a repository</span>
+          </button>
+          <button type="button" className={devopsSection === 'work-items' ? 'active' : ''} aria-pressed={devopsSection === 'work-items'} aria-controls="devops-work-items" onClick={() => setDevopsSection('work-items')}>
+            <b>Work items</b><span>Read user stories and tasks for deployment notes</span>
+          </button>
+        </nav>
+        <div id="devops-archives" hidden={devopsSection !== 'archives'}>
+          <RepositorySettings />
+        </div>
+        <div id="devops-work-items" hidden={devopsSection !== 'work-items'}>
+          <div className="settings-card-header">
+            <div><h3>Work item access</h3><p className="muted">Optional. Load stories, tasks and comments during deployment. Requires a token with <b>Work Items → Read</b> access.</p></div>
+            <span className={'pill ' + (credentialStatus.azureDevOps ? 'ok' : 'muted')}>{credentialStatus.azureDevOps ? 'Token saved' : 'Not configured'}</span>
           </div>
-          {previewBusy && previewProgress && <div className="muted" style={{ marginTop: 8 }}>Loaded {previewProgress.loaded} items · {previewProgress.queued} queued across {previewProgress.roots} stories…</div>}
-          {previewError && <div className="alert warn" style={{ marginTop: 10 }}>{previewError}</div>}
-          {previewDetails && <WorkItemDetails details={previewDetails} />}
+          <div className="devops-form">
+            <div>
+              <label htmlFor="devops-work-item-org">Organization URL</label>
+              <input id="devops-work-item-org" value={settings.azureDevOpsOrgUrl || ''} onChange={(event) => setSettings((current) => ({ ...current, azureDevOpsOrgUrl: event.target.value }))} onBlur={(event) => update({ azureDevOpsOrgUrl: event.target.value })} placeholder="https://dev.azure.com/your-organization" />
+            </div>
+            <div>
+              <label>Work item access token</label>
+              <CredentialControl name="azureDevOps" label="Azure DevOps work items" hint="Paste a token with Work Items: Read access" saved={!!credentialStatus.azureDevOps} draft={draftKeys.azureDevOps || ''} editing={!!editingKeys.azureDevOps} revealed={revealedKeys.azureDevOps} busy={credentialBusy} revealBusy={revealBusy === 'azureDevOps'} onChange={(value) => setDraftKeys((current) => ({ ...current, azureDevOps: value }))} onSave={() => saveCredential('azureDevOps')} onRemove={() => removeCredential('azureDevOps')} onReveal={() => revealCredential('azureDevOps')} onHide={() => hideCredential('azureDevOps')} onReplace={() => { hideCredential('azureDevOps'); setEditingKeys((current) => ({ ...current, azureDevOps: true })); }} onCancel={() => { setDraftKeys((current) => ({ ...current, azureDevOps: '' })); setEditingKeys((current) => ({ ...current, azureDevOps: false })); }} />
+            </div>
+          </div>
+          <p className="muted">The token is encrypted on this computer and sent only to this organization. Repository tokens are managed under Solution archives.</p>
+          <details className="settings-details devops-preview">
+            <summary>Preview work items</summary>
+            <label htmlFor="devops-work-item-preview">Story or task IDs (separate with commas)</label>
+            <div className="credential-controls">
+              <input id="devops-work-item-preview" value={previewReference} onChange={(event) => setPreviewReference(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && previewReference.trim() && !previewBusy) previewWorkItem(); }} placeholder="AB#1234, 5678, 9012" />
+              <button className="btn small secondary" disabled={!previewReference.trim() || previewBusy} onClick={previewWorkItem}>{previewBusy ? <span className="spin" /> : 'Fetch details'}</button>
+            </div>
+            {previewBusy && previewProgress && <div className="muted" style={{ marginTop: 8 }}>Loaded {previewProgress.loaded} items · {previewProgress.queued} queued across {previewProgress.roots} stories…</div>}
+            {previewError && <div className="alert warn" style={{ marginTop: 10 }}>{previewError}</div>}
+            {previewDetails && <WorkItemDetails details={previewDetails} />}
+          </details>
         </div>
       </section>
       {credentialError && <div className="alert err" role="alert">{credentialError}</div>}

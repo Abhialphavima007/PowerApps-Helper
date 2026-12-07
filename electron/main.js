@@ -15,10 +15,32 @@ const graph = require('./services/graph');
 const zip = require('./services/solutionZip');
 const store = require('./services/store');
 const clientNames = require('./services/clientName');
+const { createClientAccess } = require('./services/clientAccess');
+const clientAccess = createClientAccess();
 const ai = require('./services/ai');
 const git = require('./services/git');
 const credentials = require('./services/credentials');
 const azureDevOps = require('./services/azureDevOps');
+const azureRepos = require('./services/azureRepos');
+const { createSolutionArchives, folder: archiveFolder } = require('./services/solutionArchives');
+async function archiveAccount(snapshot = {}) {
+  const { account } = await auth.status();
+  if (!account || snapshot.accountId && snapshot.accountId !== account.homeAccountId || snapshot.tenantId && snapshot.tenantId !== account.tenantId) throw new Error('Reconnect the captured deployment account to access its archives.');
+  const profile = clientAccess.forAccount(account);
+  const clientKey = profile ? 'profile:' + profile.id : 'tenant:' + account.tenantId;
+  if (snapshot.clientKey && snapshot.clientKey !== clientKey) throw new Error('The deployment account now belongs to a different client. Restore the original client binding before retrying this archive.');
+  await auth.assertAccess(account.homeAccountId, { fresh: true });
+  const latest = await auth.status();
+  if (latest.account?.homeAccountId !== account.homeAccountId || latest.account?.tenantId !== account.tenantId) throw new Error('The account changed while archive access was checked. Open the chooser again.');
+  return { account, clientKey, profile };
+}
+const solutionArchives = createSolutionArchives({ dataverse, authorize: archiveAccount,
+  changed: (archive, identity) => {
+    try { for (const record of store.listDeployments()) if (record.runId === archive.runId && (!record.archive || record.archive.id === archive.id)) store.updateDeployment(record.id, { archive }); } catch {}
+    void auth.status().then(({ account }) => {
+      if (account?.homeAccountId === identity.accountId && account?.tenantId === identity.tenantId && win && !win.isDestroyed()) win.webContents.send('archives:status', archive);
+    }).catch(() => {});
+  } });
 const windowsHello = require('./services/windowsHello');
 const { createDeploymentPower } = require('./services/deploymentPower');
 const deploymentAgent = require('./services/deploymentAgent');
@@ -82,9 +104,15 @@ app.whenReady().then(async () => {
     return;
   }
   store.init(app.getPath('userData'));
+  clientAccess.init(app.getPath('userData'));
+  azureRepos.init(app.getPath('userData'));
   auth.init(app.getPath('userData'), (data) => {
     if (win && !win.isDestroyed()) win.webContents.send('auth:progress', data);
-  });
+  }, clientAccess);
+  solutionArchives.init(app.getPath('userData'));
+  const archiveTimer = setInterval(() => { void solutionArchives.flush().catch(() => {}); }, 30000);
+  archiveTimer.unref();
+  app.once('before-quit', () => { clearInterval(archiveTimer); solutionArchives.dispose(); });
   deploymentAutomation = createDeploymentAutomation({ auth, getSettings: store.getSettings,
     userDataPath: app.getPath('userData'), notify: notifyDeployment });
   teamsNotifications = createTeamsNotifications({ auth, credentials, getSettings: store.getSettings, notify: notifyDeployment,
@@ -159,6 +187,8 @@ async function storeArtifact({ artifact, account, sourceEnv, targetEnv, solution
 }
 
 async function saveDeploymentRecord(record) {
+  const latestArchive = solutionArchives.forRun(record.runId);
+  if (latestArchive) record = { ...record, archive: latestArchive };
   const latestTeams = teamsNotifications?.get?.(record.runId || record.teams?.runId);
   if (latestTeams) record = { ...record, teams: latestTeams };
   const saved = store.addDeployment(record);
@@ -189,25 +219,146 @@ async function saveDeploymentRecord(record) {
 function registerIpc() {
   let revealPending = false;
   let agentBusy = false;
+  let accountBusy = false;
+  let repositoryConfigBusy = false;
   const exclusiveDeployment = action => deploymentHandler(async (_event, params) => {
     if (agentBusy) return fail(new Error('A deployment is already running. Wait for it to finish.'));
+    if (accountBusy) return fail(new Error('Finish the current sign-in or account change before deploying.'));
+    if (repositoryConfigBusy) return fail(new Error('Finish the current repository connection change before deploying.'));
     agentBusy = true;
-    try { return await action(params); }
+    try { await solutionArchives.waitSource(); return await action(params); }
     finally { agentBusy = false; }
   });
   // --- Auth (multi-account) ---
   ipcMain.handle('auth:status', () => auth.status());
+  const repositoryAction = action => async (_event, ...args) => {
+    try { const context = await archiveAccount(); return ok(await action(context, ...args)); }
+    catch (error) { return fail(error); }
+  };
+  function repositoryClients(context) {
+    const clients = clientAccess.info().profiles.map(p => ({ clientKey: 'profile:' + p.id, name: p.name }));
+    if (!clients.some(c => c.clientKey === context.clientKey)) clients.push({ clientKey: context.clientKey, name: context.account.tenantId });
+    return clients;
+  }
+  function repositoryClient(context, key = context.clientKey) {
+    const client = repositoryClients(context).find(c => c.clientKey === key);
+    if (!client) throw new Error('Choose a saved client for the repository default.');
+    return client;
+  }
+  ipcMain.handle('repositories:info', repositoryAction(async (context, key) => {
+    const client = repositoryClient(context, key || context.clientKey);
+    return { ...azureRepos.list(client.clientKey), clients: repositoryClients(context), currentClientKey: context.clientKey,
+      clientKey: client.clientKey, clientName: client.clientKey === context.clientKey ? (await clientNames.get({ expectedAccount: context.account })).clientName : client.name,
+      accountId: context.account.homeAccountId, tenantId: context.account.tenantId };
+  }));
+  const repositoryConfiguration = action => repositoryAction(async (context, ...args) => {
+    if (repositoryConfigBusy) throw new Error('Finish the current repository connection change first.');
+    repositoryConfigBusy = true;
+    try { return await action(context, ...args); } finally { repositoryConfigBusy = false; }
+  });
+  ipcMain.handle('repositories:add', repositoryConfiguration(async (_context, draft) => ({ connection: await azureRepos.add(draft) })));
+  const organizationChangeAllowed = async (context, id) => {
+    await archiveAccount({ accountId: context.account.homeAccountId, tenantId: context.account.tenantId, clientKey: context.clientKey });
+    if (agentBusy || accountBusy || solutionArchives.busySource()) throw new Error('Finish the current deployment, companion export or sign-in before deleting or changing an organization URL.');
+    solutionArchives.assertConnectionRemovable(id);
+  };
+  ipcMain.handle('repositories:update', repositoryConfiguration(async (context, id, draft) => azureRepos.update(id, draft, connectionId => organizationChangeAllowed(context, connectionId))));
+  ipcMain.handle('repositories:remove', repositoryConfiguration(async (context, id) => {
+    await organizationChangeAllowed(context, id);
+    return azureRepos.remove(id);
+  }));
+  ipcMain.handle('repositories:token', repositoryConfiguration(async (_context, id, token) => { await azureRepos.replaceToken(id, token); return {}; }));
+  ipcMain.handle('repositories:refresh', repositoryAction((_context, id) => { azureRepos.clearDiscovery(id); return {}; }));
+  ipcMain.handle('repositories:projects', repositoryAction(async (_context, id) => ({ items: await azureRepos.projects(id) })));
+  ipcMain.handle('repositories:repositories', repositoryAction(async (_context, id, project) => ({ items: await azureRepos.repositories(id, project) })));
+  ipcMain.handle('repositories:branches', repositoryAction(async (_context, draft) => ({ items: await azureRepos.branches(draft) })));
+  ipcMain.handle('repositories:default', repositoryAction(async (context, draft) => {
+    if (draft.accountId !== context.account.homeAccountId || draft.tenantId !== context.account.tenantId) throw new Error('The account changed. Open the repository chooser again.');
+    const client = repositoryClient(context, draft.clientKey);
+    archiveFolder(draft.clientName);
+    await azureRepos.head(azureRepos.validateDestination(draft));
+    await archiveAccount({ accountId: context.account.homeAccountId, tenantId: context.account.tenantId, clientKey: context.clientKey });
+    repositoryClient(context, client.clientKey);
+    return { defaultDestination: azureRepos.saveDefault(client.clientKey, draft) };
+  }));
+  ipcMain.handle('repositories:clearDefault', repositoryAction((context, draft) => {
+    if (draft.accountId !== context.account.homeAccountId || draft.tenantId !== context.account.tenantId) throw new Error('The account changed. Open the repository chooser again.');
+    const client = repositoryClient(context, draft.clientKey);
+    azureRepos.clearDefault(client.clientKey); return {};
+  }));
+  ipcMain.handle('archives:list', repositoryAction(context => ({ jobs: solutionArchives.list(context.account), recovery: solutionArchives.recoveryInfo() })));
+  ipcMain.handle('archives:get', repositoryAction((context, id) => ({ archive: solutionArchives.get(id, context.account) })));
+  ipcMain.handle('archives:retry', repositoryAction(async (_context, id) => ({ archive: await solutionArchives.retry(id) })));
   ipcMain.handle('auth:add', async (_event, options) => {
-    if (agentBusy) return fail(new Error('Wait for deployment to finish before adding an account.'));
-    try { return ok({ account: await auth.addAccount(options) }); } catch (e) { return fail(e); }
+    if (agentBusy || accountBusy || solutionArchives.busySource()) return fail(new Error('Finish the current deployment, companion export or sign-in before adding an account.'));
+    accountBusy = true;
+    try { return ok({ account: await auth.addAccount(options) }); }
+    catch (e) { return fail(e); }
+    finally { accountBusy = false; }
   });
   ipcMain.handle('auth:setMethod', async (_event, method) => {
-    if (agentBusy) return fail(new Error('Wait for deployment to finish before changing sign-in method.'));
+    if (agentBusy || accountBusy) return fail(new Error('Finish the current deployment or sign-in before changing sign-in method.'));
     try { return await auth.setSignInMethod(method); } catch (e) { return fail(e); }
   });
-  ipcMain.handle('auth:setActive', (_e, id) => agentBusy ? fail(new Error('Wait for deployment to finish before switching accounts.')) : auth.setActive(id));
-  ipcMain.handle('auth:signOut', (_e, id) => agentBusy ? fail(new Error('Wait for deployment to finish before signing out.')) : auth.signOut(id));
+  ipcMain.handle('auth:setActive', async (_e, id) => {
+    if (agentBusy || accountBusy || solutionArchives.busySource()) return fail(new Error('Finish the current deployment or companion export before switching accounts.'));
+    accountBusy = true;
+    try { return await auth.setActive(id); } catch (error) { return fail(error); }
+    finally { accountBusy = false; }
+  });
+  ipcMain.handle('auth:signOut', async (_e, id) => {
+    if (agentBusy || accountBusy || solutionArchives.busySource()) return fail(new Error('Finish the current deployment or companion export before signing out.'));
+    accountBusy = true;
+    try { return await auth.signOut(id); } catch (error) { return fail(error); }
+    finally { accountBusy = false; }
+  });
   ipcMain.handle('auth:cancel', () => auth.cancelSignIn());
+
+  // Offline client intake precedes every new Microsoft account connection.
+  const accessAction = (action, includeLocation = false) => async (_event, payload) => {
+    try {
+      if (agentBusy || accountBusy || solutionArchives.busySource()) throw new Error('Finish the current deployment, companion export or sign-in before changing client access.');
+      return ok(await action(payload));
+    } catch (error) {
+      return { ...fail(error), ...(includeLocation && error.code === 'CLIENT_ACCESS_BLOCKED' && error.location ? { location: error.location } : {}) };
+    }
+  };
+  ipcMain.handle('clientAccess:info', () => {
+    try { return ok(clientAccess.info()); } catch (error) { return fail(error); }
+  });
+  ipcMain.handle('clientAccess:save', accessAction(draft => ({ profile: clientAccess.save(draft) })));
+  ipcMain.handle('clientAccess:check', accessAction(id => clientAccess.assertProfile(id, { fresh: true }), true));
+  ipcMain.handle('clientAccess:assign', accessAction(async ({ accountId, tenantId, clientId }) => {
+    accountBusy = true;
+    try {
+      const account = (await auth.listAccounts()).find(item => item.homeAccountId === accountId && item.tenantId === tenantId);
+      if (!account) throw new Error('The account changed. Select it again.');
+      return { profile: await clientAccess.bindAccount(account, clientId) };
+    } finally { accountBusy = false; }
+  }));
+  function vpnApplication(value) {
+    if (typeof value !== 'string' || !path.isAbsolute(value)) throw new Error('Choose an installed VPN app.');
+    const resolved = fs.realpathSync(value);
+    const status = fs.statSync(resolved);
+    if (process.platform === 'win32' ? !status.isFile() || path.extname(resolved).toLowerCase() !== '.exe'
+      : process.platform === 'darwin' ? !status.isDirectory() || path.extname(resolved).toLowerCase() !== '.app'
+        : !status.isFile() || !(status.mode & 0o111)) throw new Error('Choose an installed VPN application for this computer.');
+    return resolved;
+  }
+  ipcMain.handle('clientAccess:chooseVpn', accessAction(async id => {
+    clientAccess.profile(id);
+    const result = await dialog.showOpenDialog(win, { title: 'Choose your installed VPN app', properties: ['openFile'],
+      ...(process.platform === 'win32' ? { filters: [{ name: 'VPN application', extensions: ['exe'] }] } : {}) });
+    if (result.canceled || !result.filePaths[0]) return { canceled: true };
+    if (agentBusy || accountBusy || solutionArchives.busySource()) throw new Error('Finish the current deployment, companion export or sign-in before changing client access.');
+    return { profile: clientAccess.setVpnPath(id, vpnApplication(result.filePaths[0])) };
+  }));
+  ipcMain.handle('clientAccess:openVpn', accessAction(async id => {
+    const profile = clientAccess.profile(id);
+    const error = await shell.openPath(vpnApplication(profile.vpnPath));
+    if (error) throw new Error('Could not open the saved VPN app. Choose it again or open it yourself.');
+    return {};
+  }));
 
   // --- Environments / solutions ---
   ipcMain.handle('env:list', async () => {
@@ -286,8 +437,10 @@ function registerIpc() {
     return settings;
   });
   ipcMain.handle('teams:connect', async (_event, expectedTransport) => {
-    if (agentBusy) return fail(new Error('Wait for deployment to finish before connecting Teams.'));
+    if (agentBusy || accountBusy) return fail(new Error('Finish the current deployment or sign-in before connecting Teams.'));
+    accountBusy = true;
     try { return await teamsNotifications.connect(expectedTransport); } catch (error) { return fail(error); }
+    finally { accountBusy = false; }
   });
   ipcMain.handle('teams:checkWorkflow', () => {
     try { return teamsNotifications.checkWorkflow(); } catch (error) { return fail(error); }
@@ -351,7 +504,10 @@ function registerIpc() {
     return { ok: true, folder: r.filePaths[0] };
   });
   ipcMain.handle('onedrive:connect', async () => {
+    if (agentBusy || accountBusy) return fail(new Error('Finish the current deployment or sign-in before connecting OneDrive.'));
+    accountBusy = true;
     try { return await graph.connect(); } catch (e) { return fail(e); }
+    finally { accountBusy = false; }
   });
 
   // --- Pick a prebuilt solution package (.zip) and inspect it ---
@@ -428,11 +584,29 @@ function registerIpc() {
 
   // --- Utility ---
   ipcMain.handle('open:path', (_e, p) => shell.showItemInFolder(p));
-  ipcMain.handle('open:external', (_e, url) => shell.openExternal(url));
+  ipcMain.handle('open:external', async (_e, url) => {
+    try {
+      const destination = new URL(url);
+      const microsoftSignIn = ['microsoft.com', 'www.microsoft.com', 'login.microsoft.com', 'login.microsoftonline.com'].includes(destination.hostname);
+      const environment = destination.hostname.endsWith('.dynamics.com') || destination.hostname.endsWith('.powerapps.com');
+      if ((microsoftSignIn || environment) && (destination.protocol !== 'https:' || destination.username || destination.password)) {
+        throw new Error('Microsoft access requires a valid HTTPS address.');
+      }
+      if (environment) {
+        if (accountBusy) throw new Error('Finish the current sign-in or account change before opening an environment.');
+        await auth.assertAccess(undefined, { fresh: true });
+      } else if (microsoftSignIn) {
+        await auth.assertAccess(undefined, { fresh: true, signIn: true });
+      }
+      await shell.openExternal(url);
+      return ok();
+    } catch (error) { return fail(error); }
+  });
   ipcMain.handle('artifacts:dir', () => store.artifactsDir());
 
   // === Export from source (optional version bump) + inspect + store ===
   const exportDeployment = async params => {
+    await solutionArchives.waitSource(params.sourceEnvUrl);
     const { sourceEnvUrl, sourceEnvName, targetEnvName, account, solutionId, solutionName, newVersion, exportManaged } = params;
     const current = await auth.status().catch(() => ({}));
     const snapshot = { runId: crypto.randomUUID(), accountId: current.account?.homeAccountId,
@@ -473,7 +647,8 @@ function registerIpc() {
         report('store', 'error', null, stored.warning);
       }
       const teams = teamsNotifications.finish(snapshot.runId, { ok: true });
-      return ok({ artifact: outFile, inspection, stored, teams });
+      const sha256 = crypto.createHash('sha256').update(fs.readFileSync(outFile)).digest('hex');
+      return ok({ artifact: outFile, inspection, sha256, stored, teams });
     } catch (e) {
       report('export', 'error', null, e.message);
       notifyDeployment('Export stopped', e.message);
@@ -494,6 +669,12 @@ function registerIpc() {
         throw new Error('The active Microsoft account changed. Review the deployment details and try again.');
       }
       snapshot.account = current.account.username;
+      if (snapshot.archive?.enabled) {
+        const context = await archiveAccount(snapshot);
+        snapshot.tenantId = context.account.tenantId; snapshot.clientKey = context.clientKey;
+      }
+      const archiveChoice = await solutionArchives.capture(snapshot, snapshot.archive);
+      const archiveDataverse = archiveChoice ? { ...dataverse, importSolutionFromFile: (...args) => solutionArchives.importFile(snapshot, archiveChoice, ...args) } : dataverse;
       snapshot.deploymentMethod = 'agent';
       snapshot.deploymentAutomation = automationSettings(store.getSettings().deploymentAutomation);
       snapshot.repairTransport = snapshot.deploymentAutomation.repairTransport;
@@ -505,11 +686,12 @@ function registerIpc() {
       };
       report('agent', 'running', null, 'Agent deployment started.');
       const result = await deploymentAgent.runAgentDeployment(snapshot, {
-        dataverse, mcp: null, zip,
+        dataverse: archiveDataverse, mcp: null, zip,
         artifactsDir: store.artifactsDir, storeArtifact: args => storeArtifact({ ...args, report }), report, checkAccount,
         requestApproval: deploymentAutomation.requestApproval
       });
       const teams = teamsNotifications.finish(snapshot.runId, result);
+      if (archiveChoice) result.archive = solutionArchives.forRun(snapshot.runId);
       let warning = result.warning || '';
       let saved = null;
       try {
@@ -545,6 +727,7 @@ function registerIpc() {
       const teams = snapshot ? teamsNotifications.finish(snapshot.runId, { ok: false, error: error.message }) : null;
       if (snapshot) await deploymentAutomation.recordOutcome(snapshot, { ok: false, error: error.message }).catch(() => {});
       return { ...fail(error), runId: snapshot?.runId,
+        archive: snapshot ? solutionArchives.forRun(snapshot.runId) : null,
         teams: teamsNotifications.get?.(snapshot?.runId) || teams };
     }
   };
@@ -565,9 +748,15 @@ function registerIpc() {
     teamsNotifications.start(snapshot, teamsChoice);
     const report = (...args) => { stage(...args); teamsNotifications.update(snapshot.runId, ...args); };
     try {
+      let archiveChoice = null;
+      if (params.archive?.enabled) {
+        const context = await archiveAccount({ accountId: params.accountId });
+        snapshot.tenantId = context.account.tenantId; snapshot.clientKey = context.clientKey;
+        archiveChoice = await solutionArchives.capture(snapshot, params.archive);
+      }
       report('import', 'running', 1, 'Starting import…');
-      const r = await dataverse.importSolutionFromFile(
-        targetEnvUrl, artifact, { overwrite, publishWorkflows: true, expectedSha256: params.expectedSha256,
+      const r = await solutionArchives.importFile(
+        snapshot, archiveChoice, targetEnvUrl, artifact, { overwrite, publishWorkflows: true, expectedSha256: params.expectedSha256,
           retrySameVersion },
         (pct, msg) => report('import', 'running', pct, msg)
       );
@@ -607,7 +796,7 @@ function registerIpc() {
       notifyDeployment('Import stopped', e.message);
       const teams = teamsNotifications.finish(snapshot.runId, { ok: false, error: e.message });
       await deploymentAutomation.recordOutcome(snapshot, { ok: false, error: e.message }).catch(() => {});
-      return { ...fail(e), runId: snapshot.runId, teams: teamsNotifications.get?.(snapshot.runId) || teams, teamsNotifications: teamsChoice };
+      return { ...fail(e), runId: snapshot.runId, archive: solutionArchives.forRun(snapshot.runId), teams: teamsNotifications.get?.(snapshot.runId) || teams, teamsNotifications: teamsChoice };
     }
   };
   ipcMain.handle('deploy:import', exclusiveDeployment(importDeployment));
@@ -650,6 +839,7 @@ function registerIpc() {
         teams: teamsNotifications.get?.(result.runId) || result.teams,
         teamsNotifications: result.teamsNotifications,
         importAccepted: result.importAccepted, sha256: result.sha256 || queue.items[index].sha256,
+        archive: result.archive,
         artifact: result.analysis?.artifact || result.record?.artifact || queue.items[index].analysis?.artifact
       }),
       exportItem: (queue, item, index) => exportDeployment({ sourceEnvUrl: queue.sourceUrl, sourceEnvName: queue.sourceEnv,
@@ -667,6 +857,7 @@ function registerIpc() {
           artifact: item.analysis.artifact, version: item.version, overwrite: queue.overwrite,
           expectedSha256: item.sha256,
           publishChanges: queue.publishChanges, exportManaged: item.exportManaged ?? queue.exportManaged,
+          accountId: queue.accountId, archive: queue.archive,
           description: queue.description, notes: queue.notes,
           queueIndex: index, queueCount: queue.items.length }, historyRetry && item.retrySameVersion === true);
         let warning = result.warning || '';

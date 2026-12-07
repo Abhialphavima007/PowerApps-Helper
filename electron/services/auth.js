@@ -15,8 +15,10 @@ const fs = require('fs');
 const path = require('path');
 const http = require('http');
 const { randomUUID } = require('crypto');
+const { AsyncLocalStorage } = require('async_hooks');
 const { shell, safeStorage } = require('electron');
 const { PublicClientApplication, CryptoProvider } = require('@azure/msal-node');
+const { createGuardedMsalNetwork } = require('./guardedMsalNetwork');
 
 const DV_CLIENT_ID = process.env.AZURE_CLIENT_ID || '04b07795-8ddb-461a-bbee-02f9e1bf7b46'; // Azure CLI
 const GRAPH_CLIENT_ID = process.env.AZURE_GRAPH_CLIENT_ID || '14d82eec-204b-4c2f-b7e8-296a70dab67e'; // Graph CLI
@@ -43,7 +45,54 @@ let activeHomeAccountId = null;
 let signInMethods = {};
 let reportProgress = () => {};
 let inflight = null;
+let clientAccess = null;
+const accessContext = new AsyncLocalStorage();
 const SIGN_IN_TIMEOUT_MS = 5 * 60 * 1000;
+
+async function assertAccess(expectedAccountId, options = {}) {
+  if (!clientAccess) return;
+  const context = accessContext.getStore();
+  const controller = context?.controller || (options.signIn ? inflight : null);
+  const assertCurrent = () => {
+    if (controller && (inflight !== controller || Date.now() >= controller.deadline)) {
+      const error = new Error('Sign-in cancelled or timed out.');
+      error.code = 'CLIENT_ACCESS_BLOCKED';
+      throw error;
+    }
+  };
+  assertCurrent();
+  const profileId = context?.profileId || controller?.profileId;
+  if (profileId) {
+    const verified = await clientAccess.assertProfile(profileId, options);
+    assertCurrent();
+    return verified;
+  }
+  expectedAccountId ||= context?.accountId || controller?.accountId;
+  const account = await getActiveAccount();
+  if (!account || (expectedAccountId && account.homeAccountId !== expectedAccountId)) {
+    const error = new Error('Select the client account before connecting.');
+    error.code = 'CLIENT_ACCESS_BLOCKED';
+    throw error;
+  }
+  const verified = await clientAccess.assertAccount(account, options);
+  assertCurrent();
+  if ((await getActiveAccount())?.homeAccountId !== account.homeAccountId) {
+    const error = new Error('The active client account changed. Select it again before connecting.');
+    error.code = 'CLIENT_ACCESS_BLOCKED';
+    throw error;
+  }
+  return verified;
+}
+
+function acquireForAccount(pca, account, request) {
+  return accessContext.run({ ...accessContext.getStore(), accountId: account.homeAccountId },
+    () => pca.acquireTokenSilent(request));
+}
+
+function createPublicClient(clientId, plugin) {
+  return new PublicClientApplication({ auth: { clientId, authority: AUTHORITY }, cache: { cachePlugin: plugin },
+    ...(clientAccess ? { system: { networkClient: createGuardedMsalNetwork(options => assertAccess(undefined, options)) } } : {}) });
+}
 
 // ---------- encrypted cache helpers ----------
 function encrypt(str) {
@@ -89,7 +138,8 @@ function teamsCachePlugin(file) {
   };
 }
 
-function init(userDataPath, onProgress = () => {}) {
+function init(userDataPath, onProgress = () => {}, access = null) {
+  clientAccess = access;
   const dir = path.join(userDataPath, 'powerapps-helper');
   fs.mkdirSync(dir, { recursive: true });
   dvCacheFile = path.join(dir, 'msal-cache.bin');
@@ -105,10 +155,10 @@ function init(userDataPath, onProgress = () => {}) {
       signInMethods = Object.fromEntries(Object.entries(saved.signInMethods || {}).filter(([, method]) => method === 'browser' || method === 'deviceCode'));
     }
   } catch {}
-  dvPca = new PublicClientApplication({ auth: { clientId: DV_CLIENT_ID, authority: AUTHORITY }, cache: { cachePlugin: cachePlugin(dvCacheFile) } });
-  graphPca = new PublicClientApplication({ auth: { clientId: GRAPH_CLIENT_ID, authority: AUTHORITY }, cache: { cachePlugin: cachePlugin(graphCacheFile) } });
-  teamsPca = new PublicClientApplication({ auth: { clientId: GRAPH_CLIENT_ID, authority: AUTHORITY }, cache: { cachePlugin: teamsCachePlugin(teamsCacheFile) } });
-  mcpPca = new PublicClientApplication({ auth: { clientId: MCP_CLIENT_ID, authority: AUTHORITY }, cache: { cachePlugin: cachePlugin(mcpCacheFile) } });
+  dvPca = createPublicClient(DV_CLIENT_ID, cachePlugin(dvCacheFile));
+  graphPca = createPublicClient(GRAPH_CLIENT_ID, cachePlugin(graphCacheFile));
+  teamsPca = createPublicClient(GRAPH_CLIENT_ID, teamsCachePlugin(teamsCacheFile));
+  mcpPca = createPublicClient(MCP_CLIENT_ID, cachePlugin(mcpCacheFile));
   cryptoProvider = new CryptoProvider();
 }
 
@@ -160,15 +210,11 @@ function cancelSignIn() {
 }
 
 // Manual, cancellable loopback interactive sign-in for a given client (pca).
-async function interactiveLogin(pca, scopes, loginHint) {
-  cancelSignIn();
+async function interactiveLogin(pca, scopes, loginHint, controller, cancelled) {
   const server = http.createServer();
-  const controller = { server, requestId: randomUUID(), method: 'browser' };
-  const cancelled = new Promise((_, reject) => { controller.reject = reject; });
-  inflight = controller;
-  progress(controller, { stage: 'started', loginHint });
+  controller.server = server;
+  const context = accessContext.getStore();
   try {
-    controller.timeout = setTimeout(() => controller.reject(new Error('Sign-in timed out. Please try again.')), SIGN_IN_TIMEOUT_MS);
     const { verifier, challenge } = await Promise.race([cryptoProvider.generatePkceCodes(), cancelled]);
     await Promise.race([new Promise((res, rej) => {
       server.once('error', rej);
@@ -189,6 +235,7 @@ async function interactiveLogin(pca, scopes, loginHint) {
     const result = await Promise.race([new Promise((resolve, reject) => {
       server.on('request', async (req, res) => {
         try {
+          if (inflight !== controller) throw new Error('Sign-in cancelled.');
           const u = new URL(req.url, redirectUri);
           if (u.pathname === '/favicon.ico') { res.statusCode = 204; return res.end(); }
           const err = u.searchParams.get('error');
@@ -198,7 +245,9 @@ async function interactiveLogin(pca, scopes, loginHint) {
             return reject(new Error(u.searchParams.get('error_description') || err));
           }
           if (!code) { res.end('Waiting for sign-in…'); return; }
-          const token = await pca.acquireTokenByCode({ code, scopes, redirectUri, codeVerifier: verifier });
+          // Server callbacks retain the selected client's policy explicitly.
+          const token = await accessContext.run(context, () => pca.acquireTokenByCode({ code, scopes, redirectUri, codeVerifier: verifier }));
+          if (inflight !== controller) throw new Error('Sign-in cancelled.');
           res.end(SUCCESS_HTML);
           resolve(token);
         } catch (e) {
@@ -206,26 +255,21 @@ async function interactiveLogin(pca, scopes, loginHint) {
           reject(e);
         }
       });
-      shell.openExternal(authUrl).catch(reject);
+      assertAccess(undefined, { fresh: true }).then(() => {
+        if (inflight !== controller) throw new Error('Sign-in cancelled.');
+        return shell.openExternal(authUrl);
+      }).catch(reject);
     }), cancelled]);
     return result;
   } catch (error) {
     throw signInError(error);
   } finally {
-    try { if (controller.timeout) clearTimeout(controller.timeout); } catch {}
     try { server.close(); } catch {}
-    if (inflight === controller) {
-      progress(controller, { stage: 'finished' });
-      inflight = null;
-    }
   }
 }
 
-async function deviceCodeLogin(pca, scopes, loginHint) {
-  cancelSignIn();
-  const controller = { requestId: randomUUID(), method: 'deviceCode' };
-  const cancelled = new Promise((_, reject) => { controller.reject = reject; });
-  const deadline = Date.now() + SIGN_IN_TIMEOUT_MS;
+async function deviceCodeLogin(pca, scopes, loginHint, controller, cancelled) {
+  const deadline = controller.deadline;
   controller.deviceRequest = {
     scopes,
     timeout: SIGN_IN_TIMEOUT_MS / 1000,
@@ -245,14 +289,8 @@ async function deviceCodeLogin(pca, scopes, loginHint) {
         stage: 'code', userCode: response.userCode, verificationUri: uri.href,
         expiresAt: Math.min(deadline, Date.now() + response.expiresIn * 1000), loginHint
       });
-    }
+    } 
   };
-  inflight = controller;
-  progress(controller, { stage: 'started', loginHint });
-  controller.timeout = setTimeout(() => {
-    controller.deviceRequest.cancel = true;
-    controller.reject(new Error('Sign-in timed out. Please try again for a new code.'));
-  }, SIGN_IN_TIMEOUT_MS);
   try {
     const knownAccounts = new Set((await Promise.race([pca.getTokenCache().getAllAccounts(), cancelled])).map((account) => account.homeAccountId));
     if (inflight !== controller || controller.deviceRequest.cancel) throw new Error('Sign-in cancelled.');
@@ -268,23 +306,56 @@ async function deviceCodeLogin(pca, scopes, loginHint) {
     throw signInError(error);
   } finally {
     controller.deviceRequest.cancel = true;
-    clearTimeout(controller.timeout);
-    if (inflight === controller) {
-      progress(controller, { stage: 'finished' });
-      inflight = null;
-    }
   }
 }
 
-function login(pca, scopes, loginHint, method = activeSignInMethod()) {
-  return validateMethod(method) === 'deviceCode'
-    ? deviceCodeLogin(pca, scopes, loginHint)
-    : interactiveLogin(pca, scopes, loginHint);
+async function login(pca, scopes, loginHint, method = activeSignInMethod(), onResult = result => result) {
+  validateMethod(method);
+  cancelSignIn();
+  const context = accessContext.getStore() || {};
+  const accountId = context.profileId ? undefined : (await getActiveAccount())?.homeAccountId;
+  const controller = { requestId: randomUUID(), method, profileId: context.profileId, accountId,
+    deadline: Date.now() + SIGN_IN_TIMEOUT_MS };
+  const cancelled = new Promise((_, reject) => { controller.reject = reject; });
+  const assertCurrent = () => {
+    if (inflight !== controller) throw new Error('Sign-in cancelled.');
+  };
+  inflight = controller;
+  progress(controller, { stage: 'started', loginHint });
+  controller.timeout = setTimeout(() => {
+    if (controller.deviceRequest) controller.deviceRequest.cancel = true;
+    controller.reject(new Error('Sign-in timed out. Please try again.'));
+  }, SIGN_IN_TIMEOUT_MS);
+  return accessContext.run({ ...context, accountId, controller }, async () => {
+    try {
+      await Promise.race([assertAccess(undefined, { fresh: true }), cancelled]);
+      assertCurrent();
+      const result = await (method === 'deviceCode'
+        ? deviceCodeLogin(pca, scopes, loginHint, controller, cancelled)
+        : interactiveLogin(pca, scopes, loginHint, controller, cancelled));
+      assertCurrent();
+      return await Promise.race([onResult(result, assertCurrent), cancelled]);
+    } catch (error) {
+      throw signInError(error);
+    } finally {
+      clearTimeout(controller.timeout);
+      if (controller.deviceRequest) controller.deviceRequest.cancel = true;
+      try { controller.server?.close(); } catch {}
+      if (inflight === controller) {
+        progress(controller, { stage: 'finished' });
+        inflight = null;
+      }
+    }
+  });
 }
 
 // ---------- accounts (Dataverse client is the source of truth) ----------
 function mapAcct(a) {
-  return { username: a.username, name: a.name || a.username, tenantId: a.tenantId, homeAccountId: a.homeAccountId, active: a.homeAccountId === activeHomeAccountId, signInMethod: signInMethods[a.homeAccountId] || 'browser' };
+  let profile = null;
+  let clientAccessError = '';
+  try { profile = clientAccess?.forAccount(a) || null; }
+  catch (error) { clientAccessError = error.message; }
+  return { username: a.username, name: a.name || a.username, tenantId: a.tenantId, homeAccountId: a.homeAccountId, active: a.homeAccountId === activeHomeAccountId, signInMethod: signInMethods[a.homeAccountId] || 'browser', clientAccess: profile, clientAccessError };
 }
 async function allAccounts() {
   return dvPca.getTokenCache().getAllAccounts();
@@ -299,13 +370,29 @@ async function getActiveAccount() {
   if (activeHomeAccountId !== acc.homeAccountId) { activeHomeAccountId = acc.homeAccountId; persistActive(); }
   return acc;
 }
-async function addAccount({ method = 'browser' } = {}) {
+async function addAccount({ method = 'browser', clientId } = {}) {
   validateMethod(method);
-  const r = await login(dvPca, scopeFor(GLOBAL_DISCO), undefined, method);
-  activeHomeAccountId = r.account.homeAccountId;
-  signInMethods[activeHomeAccountId] = method;
-  persistActive();
-  return mapAcct(r.account);
+  return accessContext.run(clientId ? { profileId: clientId } : {}, async () => {
+    if (clientAccess && !clientId) throw new Error('Choose or set up the client before connecting.');
+    const knownAccounts = allAccounts().then(accounts => ({ accounts }), error => ({ error }));
+    return login(dvPca, scopeFor(GLOBAL_DISCO), undefined, method, async (r, assertCurrent) => {
+      const snapshot = await knownAccounts;
+      if (snapshot.error) throw snapshot.error;
+      const known = new Set(snapshot.accounts.map(account => account.homeAccountId));
+      try {
+        assertCurrent();
+        if (clientAccess) await clientAccess.bindAccount(r.account, clientId, { beforeCommit: assertCurrent });
+        assertCurrent();
+        activeHomeAccountId = r.account.homeAccountId;
+        signInMethods[activeHomeAccountId] = method;
+        persistActive();
+        return mapAcct(r.account);
+      } catch (error) {
+        if (!known.has(r.account.homeAccountId)) await dvPca.getTokenCache().removeAccount(r.account);
+        throw error;
+      }
+    });
+  });
 }
 async function setSignInMethod(method) {
   validateMethod(method);
@@ -317,6 +404,9 @@ async function setSignInMethod(method) {
   return { ok: true, account: mapAcct(account) };
 }
 async function setActive(homeAccountId) {
+  const selected = (await allAccounts()).find(account => account.homeAccountId === homeAccountId);
+  if (!selected) throw new Error('Choose a connected account.');
+  if (clientAccess) await clientAccess.assertAccount(selected, { fresh: true });
   activeHomeAccountId = homeAccountId;
   persistActive();
   const a = await getActiveAccount();
@@ -330,7 +420,7 @@ async function signOut(homeAccountId) {
   for (const a of accts) if (!homeAccountId || a.homeAccountId === homeAccountId) await cache.removeAccount(a);
   // Clear all local Teams tokens without requiring an unlocked keychain at sign-out.
   if (fs.existsSync(teamsCacheFile)) fs.unlinkSync(teamsCacheFile);
-  teamsPca = new PublicClientApplication({ auth: { clientId: GRAPH_CLIENT_ID, authority: AUTHORITY }, cache: { cachePlugin: teamsCachePlugin(teamsCacheFile) } });
+  teamsPca = createPublicClient(GRAPH_CLIENT_ID, teamsCachePlugin(teamsCacheFile));
   try {
     const mcpCache = mcpPca.getTokenCache();
     for (const mcpAccount of await mcpCache.getAllAccounts()) {
@@ -363,12 +453,21 @@ async function status() {
 
 // ---------- Dataverse tokens ----------
 async function getToken(resourceUrl) {
+  await assertAccess();
   const scopes = scopeFor(resourceUrl);
   const account = await getActiveAccount();
   if (account) {
-    try { return (await dvPca.acquireTokenSilent({ account, scopes })).accessToken; } catch {}
+    try { return (await acquireForAccount(dvPca, account, { account, scopes })).accessToken; }
+    catch (error) { if (error.code === 'CLIENT_ACCESS_BLOCKED') throw error; }
   }
+  const knownAccounts = clientAccess ? await allAccounts() : [];
   const r = await login(dvPca, scopes, account ? account.username : undefined);
+  if (clientAccess && account && (r.account?.homeAccountId !== account.homeAccountId || r.account?.tenantId !== account.tenantId)) {
+    if (r.account && !knownAccounts.some(item => item.homeAccountId === r.account.homeAccountId && item.tenantId === r.account.tenantId)) {
+      await dvPca.getTokenCache().removeAccount(r.account);
+    }
+    throw new Error('Microsoft sign-in used a different account or tenant. Retry with the active client account.');
+  }
   activeHomeAccountId = r.account.homeAccountId;
   persistActive();
   return r.accessToken;
@@ -376,13 +475,15 @@ async function getToken(resourceUrl) {
 
 // Background deployment reporting must not prompt for sign-in or switch accounts.
 async function getTokenSilent(resourceUrl, expectedAccountId) {
+  await assertAccess(expectedAccountId);
   const account = await getActiveAccount();
   if (!account || (expectedAccountId && account.homeAccountId !== expectedAccountId)) {
     throw new Error('Sign in with the deployment account to report notifications.');
   }
   try {
-    return (await dvPca.acquireTokenSilent({ account, scopes: scopeFor(resourceUrl) })).accessToken;
-  } catch {
+    return (await acquireForAccount(dvPca, account, { account, scopes: scopeFor(resourceUrl) })).accessToken;
+  } catch (error) {
+    if (error.code === 'CLIENT_ACCESS_BLOCKED') throw error;
     throw new Error('Sign in to the setup environment, then retry pending notifications.');
   }
 }
@@ -395,7 +496,8 @@ async function getTenantTokenSilent(expectedAccount) {
   if (!account || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(account.tenantId || '') ||
       (account.environment && account.environment !== 'login.microsoftonline.com')) return null;
   try {
-    const result = await dvPca.acquireTokenSilent({
+    if (clientAccess) await clientAccess.assertAccount(account);
+    const result = await acquireForAccount(dvPca, account, {
       account, scopes: scopeFor('https://management.azure.com'),
       authority: `https://login.microsoftonline.com/${account.tenantId}`
     });
@@ -406,19 +508,23 @@ async function getTenantTokenSilent(expectedAccount) {
 }
 
 async function getMcpToken(resourceUrl) {
+  await assertAccess();
   const active = await getActiveAccount();
   if (!active) throw new Error('Sign in to a Microsoft account before using the deployment agent.');
   const scopes = scopeFor(resourceUrl);
   const mcpCache = mcpPca.getTokenCache();
   const cachedAccounts = await mcpCache.getAllAccounts();
   const matches = cachedAccounts.filter(
-    (item) => item.username?.toLowerCase() === active.username?.toLowerCase()
+    (item) => item.username?.toLowerCase() === active.username?.toLowerCase() &&
+      (!clientAccess || (item.homeAccountId === active.homeAccountId && item.tenantId === active.tenantId))
   );
   for (const account of matches) {
-    try { return (await mcpPca.acquireTokenSilent({ account, scopes })).accessToken; } catch {}
+    try { return (await acquireForAccount(mcpPca, account, { account, scopes })).accessToken; }
+    catch (error) { if (error.code === 'CLIENT_ACCESS_BLOCKED') throw error; }
   }
   const result = await login(mcpPca, scopes, active.username);
-  if (result.account?.username?.toLowerCase() !== active.username?.toLowerCase()) {
+  if (result.account?.username?.toLowerCase() !== active.username?.toLowerCase() ||
+      (clientAccess && (result.account?.homeAccountId !== active.homeAccountId || result.account?.tenantId !== active.tenantId))) {
     // Remove only an account introduced by this rejected sign-in. Keep any
     // existing account and the desktop's active deployment identity intact.
     if (result.account && !cachedAccounts.some(account => account.homeAccountId === result.account.homeAccountId)) {
@@ -435,23 +541,31 @@ async function graphAccountMatchingActive() {
   if (!a.length) return null;
   const active = await getActiveAccount();
   if (active) {
-    const m = a.find((x) => (x.username || '').toLowerCase() === (active.username || '').toLowerCase());
+    const m = a.find(x => x.homeAccountId === active.homeAccountId && x.tenantId === active.tenantId);
     if (m) return m;
   }
-  return a[0];
+  return null;
 }
 async function getGraphToken(scopes) {
+  await assertAccess();
   const acc = await graphAccountMatchingActive();
   if (acc) {
-    try { return (await graphPca.acquireTokenSilent({ account: acc, scopes })).accessToken; } catch {}
+    try { return (await acquireForAccount(graphPca, acc, { account: acc, scopes })).accessToken; }
+    catch (error) { if (error.code === 'CLIENT_ACCESS_BLOCKED') throw error; }
   }
   const active = await getActiveAccount();
+  const knownAccounts = await graphPca.getTokenCache().getAllAccounts();
   const r = await login(graphPca, scopes, active ? active.username : undefined);
+  if (active && (r.account?.homeAccountId !== active.homeAccountId || r.account?.tenantId !== active.tenantId)) {
+    if (r.account && !knownAccounts.some(item => item.homeAccountId === r.account.homeAccountId)) await graphPca.getTokenCache().removeAccount(r.account);
+    throw new Error('OneDrive sign-in used a different account or tenant. Retry with the active client account.');
+  }
   return r.accessToken;
 }
 
 // Teams consent is explicit; background updates never prompt or use another tenant.
 async function getTeamsGraphToken(scopes, expectedAccountId, interactive = false) {
+  await assertAccess(expectedAccountId);
   assertTeamsEncryption();
   const active = await getActiveAccount();
   if (!active || active.homeAccountId !== expectedAccountId) {
@@ -462,7 +576,8 @@ async function getTeamsGraphToken(scopes, expectedAccountId, interactive = false
     account.username?.toLowerCase() === active.username?.toLowerCase());
   for (const account of matches) {
     let result;
-    try { result = await teamsPca.acquireTokenSilent({ account, scopes }); } catch { continue; }
+    try { result = await acquireForAccount(teamsPca, account, { account, scopes }); }
+    catch (error) { if (error.code === 'CLIENT_ACCESS_BLOCKED') throw error; continue; }
     if ((await getActiveAccount())?.homeAccountId !== expectedAccountId) throw new Error('The active Microsoft account changed. Reconnect Teams.');
     return result.accessToken;
   }
@@ -485,6 +600,7 @@ module.exports = {
   setSignInMethod,
   signOut,
   status,
+  assertAccess,
   getToken,
   getTokenSilent,
   getTenantTokenSilent,

@@ -27,8 +27,8 @@ export default function SignInPrompt({ progress, onCancel }) {
   const openSignIn = async () => {
     try {
       const result = await api.util.openExternal(progress.verificationUri);
-      if (result?.ok === false) setMessage('Open the Microsoft address shown above in your browser.');
-    } catch { setMessage('Open the Microsoft address shown above in your browser.'); }
+      if (result?.ok === false) setMessage(result.error || 'Client access is paused. Check your VPN connection and try again.');
+    } catch { setMessage('Could not open Microsoft sign-in. Check your VPN connection and try again.'); }
   };
 
   return <dialog ref={dialogRef} className="sign-in-dialog" aria-labelledby="sign-in-heading" onCancel={(event) => { event.preventDefault(); onCancel(); }}>
